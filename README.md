@@ -76,9 +76,9 @@ Two branches or clones can still create the same ticket number. `hive doctor` fi
 
 ### Usage limits
 
-Antigravity's numbers come from its own `agy usage` command. Claude Code only shares them with a status line, so
-`hive usage connect` puts Hivekeeper in front of yours, which keeps working. `hive usage disconnect` undoes it.
-Neither reads your credentials.
+The board and `hive usage` ask Claude Code and Antigravity through their own usage commands, about every five
+minutes while the board is in view. That uses nothing from your plan, needs no setup, and never reads your
+credentials. A model with its own weekly limit is listed separately.
 
 ## Development
 

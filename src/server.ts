@@ -7,7 +7,7 @@ import { HUMAN } from "./actor.ts";
 import { HiveError, type Change, type Fields, type NewTicket, type Store } from "./store.ts";
 import { IMAGE_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
 import type { State } from "./types.ts";
-import { readUsage, refreshAntigravity } from "./usage.ts";
+import { readUsage, refreshUsage } from "./usage.ts";
 
 const WEB = fileURLToPath(new URL("../dist/web/", import.meta.url));
 const DEFAULT_PORT = 4680;
@@ -116,7 +116,7 @@ async function handle(
   if (method === "GET" && pathname === "/api/about") return send(response, 200, { root: store.root, pid: process.pid });
   if (method === "GET" && pathname === "/api/usage") {
     // Answers with what is known now. The page asks again while `refreshing` is true.
-    void refreshAntigravity();
+    void refreshUsage();
     return send(response, 200, readUsage());
   }
   const review = /^\/api\/reviews\/([\w.-]+)(\/picture)?$/.exec(pathname);

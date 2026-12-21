@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs, styleText } from "node:util";
@@ -14,7 +14,7 @@ import {
   HiveError, Store, byPriority, findRoot, nextReady, openDependencies, type Change, type Fields,
 } from "./store.ts";
 import { STATES, percent, quietFor, type Priority, type ReviewSummary, type State, type Ticket } from "./types.ts";
-import { connectClaude, disconnectClaude, readUsage, recordClaude, refreshAntigravity } from "./usage.ts";
+import { readUsage, refreshUsage } from "./usage.ts";
 
 const HELP = `hive: shared tickets for people and coding agents
 
@@ -44,8 +44,6 @@ const HELP = `hive: shared tickets for people and coding agents
   hive review                   Reviews and how far along they are
 
   hive usage                    Claude and Antigravity plan limits  [--refresh]
-  hive usage connect            Read Claude's limits through its status line, keeping your own
-  hive usage disconnect         Put your status line back as it was
 
   hive doctor                   Look for unreadable files, repeated ids and missing dependencies
 
@@ -66,7 +64,7 @@ function readArgs() {
         message: { type: "string", short: "m" }, milestone: { type: "string" }, name: { type: "string" },
         "no-open": { type: "boolean" }, port: { type: "string" }, prefix: { type: "string" },
         priority: { type: "string", short: "p" }, refresh: { type: "boolean" }, state: { type: "string" }, stop: { type: "boolean" },
-        tag: { type: "string", short: "t", multiple: true }, take: { type: "boolean" }, then: { type: "string" },
+        tag: { type: "string", short: "t", multiple: true }, take: { type: "boolean" },
         ticket: { type: "string" }, title: { type: "string" }, wait: { type: "boolean" }, undo: { type: "boolean" }, version: { type: "boolean", short: "v" },
         what: { type: "string" },
       },
@@ -90,8 +88,7 @@ async function run(): Promise<void> {
     return print(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   }
   if (command === "init") return runInit();
-  if (command === "usage") return runUsage(args[0]);
-  if (command === "statusline") return runStatusLine();
+  if (command === "usage") return runUsage();
 
   const root = findRoot(process.cwd());
   if (!root) throw new HiveError("no Hivekeeper project here. Run: hive init");
@@ -199,17 +196,12 @@ function runInit(): void {
   print('Next: hive new "Your first ticket", then hive board');
 }
 
-async function runUsage(action: string | undefined): Promise<void> {
-  if (action === "connect") {
-    const onPath = (process.env.PATH ?? "").split(path.delimiter).some((dir) => dir && fs.existsSync(path.join(dir, "hive")));
-    if (!onPath) throw new HiveError("Claude Code needs to find hive on your PATH. Install it there first");
-    return print(connectClaude());
-  }
-  if (action === "disconnect") return print(disconnectClaude());
-  if (action) throw new HiveError(`unknown usage command "${action}". Use connect or disconnect`);
-  await refreshAntigravity(opts.refresh);
+async function runUsage(): Promise<void> {
+  await refreshUsage(opts.refresh);
   const usage = readUsage();
   if (opts.json) return json(usage);
+  const width = Math.max(0, ...usage.plans.flatMap((plan) => plan.windows.map((window) => window.name.length)));
+  if (!usage.plans.length && !usage.hints.length) print("Neither claude nor agy is installed, so there are no limits to show");
   for (const plan of usage.plans) {
     print(`${styleText("bold", plan.name)}${styleText("dim", `  read ${duration(Date.now() - Date.parse(plan.read))} ago`)}`);
     for (const window of plan.windows) {
@@ -217,28 +209,10 @@ async function runUsage(action: string | undefined): Promise<void> {
       const tone = (window.used ?? 0) >= 90 ? "red" : (window.used ?? 0) >= 70 ? "yellow" : "green";
       const filled = Math.round((window.used ?? 0) / 5);
       const resets = window.resets ? `resets in ${duration(Date.parse(window.resets) - Date.now())}` : "not started";
-      print(`  ${window.name.padEnd(7)} ${styleText(tone, "█".repeat(filled))}${styleText("dim", "░".repeat(20 - filled))} ${used.padStart(4)} used  ${styleText("dim", resets)}`);
+      print(`  ${window.name.padEnd(width)} ${styleText(tone, "█".repeat(filled))}${styleText("dim", "░".repeat(20 - filled))} ${used.padStart(4)} used  ${styleText("dim", resets)}`);
     }
   }
   for (const hint of usage.hints) print(styleText("dim", hint));
-}
-
-/** Claude Code runs this after each reply. It must never get in the way of the user's own status line. */
-function runStatusLine(): void {
-  const input = fs.readFileSync(0, "utf8");
-  let readings: ReturnType<typeof recordClaude> = {};
-  try {
-    readings = recordClaude(JSON.parse(input));
-  } catch {
-    // No numbers this time.
-  }
-  if (opts.then) {
-    const { status } = spawnSync(opts.then, { shell: true, input, stdio: ["pipe", "inherit", "inherit"] });
-    process.exitCode = status ?? 1;
-    return;
-  }
-  const shown = [["5h", readings.five_hour], ["week", readings.seven_day]] as const;
-  print(shown.flatMap(([name, reading]) => (reading ? [`${name} ${percent(reading.used)}`] : [])).join(" · "));
 }
 
 function duration(ms: number): string {

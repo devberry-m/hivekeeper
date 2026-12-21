@@ -1,101 +1,105 @@
 /**
- * Plan limits for Claude Code and Antigravity, kept per user rather than per project. No credentials:
- * Claude Code hands its numbers to the status line command, and Antigravity has a command that prints them.
+ * Plan limits for Claude Code and Antigravity, kept per user rather than per project. Each tool is asked
+ * through its own usage command, which spends nothing from the plan. No credentials are read.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { HiveError } from "./store.ts";
 import type { Plan, Usage, UsageWindow } from "./types.ts";
 
 const STALE = 5 * 60_000;
-const CLAUDE_WINDOWS = { five_hour: "5-hour", seven_day: "Weekly" } as const;
 
-const cacheDir = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "hivekeeper");
-const claudeCache = () => path.join(cacheDir(), "claude.json");
-const antigravityCache = () => path.join(cacheDir(), "antigravity.json");
+type Reading = Omit<Plan, "read">[];
 
-/** Epoch seconds, as Claude Code sends them. */
-interface Reading {
-  used: number;
-  resets: number;
-  read: number;
-}
-type ClaudeReadings = Partial<Record<keyof typeof CLAUDE_WINDOWS, Reading>>;
-
-/** Takes what Claude Code writes to a status line command. Returns the merged readings. */
-export function recordClaude(input: unknown, now = Date.now()): ClaudeReadings {
-  const saved = readJson<ClaudeReadings>(claudeCache()) ?? {};
-  const limits = (input as { rate_limits?: Record<string, { used_percentage?: unknown; resets_at?: unknown } | null> } | null)?.rate_limits;
-  let changed = false;
-  for (const key of Object.keys(CLAUDE_WINDOWS) as (keyof typeof CLAUDE_WINDOWS)[]) {
-    const used = limits?.[key]?.used_percentage;
-    const resets = limits?.[key]?.resets_at;
-    if (typeof used !== "number" || typeof resets !== "number") continue;
-    const next = { used, resets, read: Math.floor(now / 1000) };
-    if (!isNewer(next, saved[key])) continue;
-    saved[key] = next;
-    changed = true;
-  }
-  if (changed) writeJson(claudeCache(), saved);
-  return saved;
+interface Source {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  parse: (stdout: string) => Reading | null;
 }
 
-/**
- * Every open session reports, and an idle one repeats numbers from hours ago. Use only goes up within
- * a window, so a lower figure for the same window, or any figure for an earlier one, is old news.
- */
-function isNewer(next: Reading, saved: Reading | undefined): boolean {
-  if (!saved || next.resets > saved.resets + 60) return true;
-  return next.resets >= saved.resets - 60 && next.used >= saved.used;
-}
-
-function claudePlan(now: number): Plan | null {
-  const saved = readJson<ClaudeReadings>(claudeCache());
-  if (!saved) return null;
-  const entries = Object.entries(saved) as [keyof typeof CLAUDE_WINDOWS, Reading][];
-  if (!entries.length) return null;
-  return {
+const SOURCES: Source[] = [
+  {
+    id: "claude",
     name: "Claude",
-    windows: entries.map(([key, value]) => current({ name: CLAUDE_WINDOWS[key], used: value.used, resets: iso(value.resets * 1000) }, now)),
-    read: iso(Math.max(...entries.map(([, value]) => value.read)) * 1000),
-  };
-}
-
-/** A window past its reset has started again from nothing. */
-function current(window: UsageWindow, now: number): UsageWindow {
-  return window.resets && Date.parse(window.resets) <= now ? { ...window, used: 0, resets: "" } : window;
-}
-
-let inFlight: Promise<void> | null = null;
-let antigravityMissing = false;
-
-/** Asks Antigravity, which takes a few seconds. Does nothing if the last answer is recent. */
-export function refreshAntigravity(force = false): Promise<void> {
-  if (inFlight) return inFlight;
-  const saved = readJson<{ read: string }>(antigravityCache());
-  if (!force && saved && Date.now() - Date.parse(saved.read) < STALE) return Promise.resolve();
-  inFlight = new Promise<void>((resolve) => {
+    command: "claude",
+    // Leaves out the user's hooks, connectors and history: this only asks a question.
+    args: ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""],
+    parse: parseClaude,
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    command: "agy",
     // Without --log-file it leaves a new log behind each time.
-    execFile("agy", ["--log-file", os.devNull, "usage", "--json"], { timeout: 30_000 }, (error, stdout) => {
-      antigravityMissing = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
-      const plans = error ? null : parseAntigravity(stdout);
+    args: ["--log-file", os.devNull, "usage", "--json"],
+    parse: parseAntigravity,
+  },
+];
+
+const inFlight = new Map<string, Promise<void>>();
+/** Results of the last attempt in this process, so a tool that fails isn't asked again every minute. */
+const attempts = new Map<string, { at: number; outcome: "ok" | "missing" | "failed" }>();
+
+/** Asks each tool, which takes a few seconds. Skips one that was asked recently. */
+export async function refreshUsage(force = false): Promise<void> {
+  await Promise.all(SOURCES.map((source) => {
+    const last = Math.max(Date.parse(load(source)?.read ?? "") || 0, attempts.get(source.id)?.at ?? 0);
+    if (!force && Date.now() - last < STALE) return undefined;
+    if (!inFlight.has(source.id)) inFlight.set(source.id, ask(source).finally(() => inFlight.delete(source.id)));
+    return inFlight.get(source.id);
+  }));
+}
+
+function ask(source: Source): Promise<void> {
+  fs.mkdirSync(cacheDir(), { recursive: true });
+  // An agent may be the one asking. Without these the new process would think it belongs to that session.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^CLAUDE_?CODE(?!_USE|_OAUTH)/.test(key)));
+  return new Promise((resolve) => {
+    const child = execFile(source.command, source.args, { cwd: cacheDir(), env, timeout: 30_000, maxBuffer: 8 << 20 }, (error, stdout) => {
+      const plans = error ? null : source.parse(stdout);
+      const missing = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+      attempts.set(source.id, { at: Date.now(), outcome: plans ? "ok" : missing ? "missing" : "failed" });
       // On failure the old numbers stay, with their age showing.
-      if (plans) writeJson(antigravityCache(), { read: iso(Date.now()), plans });
+      if (plans) save(source, plans);
       resolve();
     });
-  }).finally(() => { inFlight = null; });
-  return inFlight;
+    child.stdin?.end();
+  });
 }
 
-export function parseAntigravity(stdout: string): { name: string; windows: UsageWindow[] }[] | null {
+export function parseClaude(stdout: string): Reading | null {
+  interface Limit { kind: string; group: string; percent: number | null; resets_at: string | null; scope: { model?: { display_name?: string } | null } | null }
+  try {
+    const line = stdout.split("\n").find((text) => text.includes('"usage_report"'));
+    const limits = JSON.parse(line!).usage_report.rate_limits.limits as Limit[];
+    if (!limits.length) return null;
+    return [{
+      name: "Claude",
+      windows: limits.map((limit) => {
+        const model = limit.scope?.model?.display_name;
+        const name = limit.group === "session" ? "5-hour" : limit.group === "weekly" ? "Weekly" : limit.kind;
+        return {
+          name: model ? `${name} ${model}` : name,
+          used: typeof limit.percent === "number" ? limit.percent : null,
+          resets: limit.resets_at ? iso(Date.parse(limit.resets_at)) : "",
+        };
+      }),
+    }];
+  } catch {
+    return null;
+  }
+}
+
+export function parseAntigravity(stdout: string): Reading | null {
   interface Bucket { name?: string; window?: string; remaining_fraction?: number; reset_time?: string }
   try {
     const groups = JSON.parse(stdout).command.data.groups as { name: string; buckets: Bucket[] }[];
     const names: Record<string, string> = { "5h": "5-hour", weekly: "Weekly" };
     return groups.map((group) => ({
-      name: group.name.replace(/ models$/i, "") + " (Antigravity)",
+      name: `Antigravity: ${group.name.replace(/ models$/i, "")}`,
       windows: group.buckets
         .map((bucket) => ({
           name: names[bucket.window ?? ""] ?? bucket.name ?? "Limit",
@@ -110,94 +114,41 @@ export function parseAntigravity(stdout: string): { name: string; windows: Usage
 }
 
 export function readUsage(now = Date.now()): Usage {
-  const claude = claudePlan(now);
-  const saved = readJson<{ read: string; plans: { name: string; windows: UsageWindow[] }[] }>(antigravityCache());
-  const antigravity = (saved?.plans ?? []).map((plan) => ({
-    ...plan, windows: plan.windows.map((window) => current(window, now)), read: saved!.read,
-  }));
+  const plans: Plan[] = [];
   const hints: string[] = [];
-  if (!claude && fs.existsSync(claudeDir())) {
-    hints.push(
-      isConnected()
-        ? "Claude: numbers appear after the next reply in Claude Code (Pro, Max and Ultra plans)"
-        : "Claude: not connected yet. Run: hive usage connect",
-    );
+  for (const source of SOURCES) {
+    const saved = load(source);
+    for (const plan of saved?.plans ?? []) {
+      plans.push({ ...plan, windows: plan.windows.map((window) => current(window, now)), read: saved!.read });
+    }
+    if (!saved && attempts.get(source.id)?.outcome === "failed") {
+      hints.push(`${source.name}: couldn't read its limits. Check that ${source.command} is signed in to a plan`);
+    }
   }
-  if (!saved && !antigravityMissing && !inFlight) hints.push("Antigravity: couldn't read its usage. Try: agy usage");
-  return { plans: [...(claude ? [claude] : []), ...antigravity], hints, refreshing: inFlight !== null };
+  return { plans, hints, refreshing: inFlight.size > 0 };
 }
 
-const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
-const settingsFile = () => path.join(claudeDir(), "settings.json");
-const COMMAND = "hive statusline";
-
-interface Settings {
-  statusLine?: { type?: string; command?: string };
+/** A window past its reset has started again from nothing. */
+function current(window: UsageWindow, now: number): UsageWindow {
+  return window.resets && Date.parse(window.resets) <= now ? { ...window, used: 0, resets: "" } : window;
 }
 
-/** Puts Hivekeeper in front of the user's status line. Theirs still runs and is what they see. */
-export function connectClaude(): string {
-  const settings = readSettings();
-  const existing = settings.statusLine?.command;
-  if (existing?.startsWith(COMMAND)) return "Already connected";
-  const command = existing ? `${COMMAND} --then ${quote(existing)}` : COMMAND;
-  settings.statusLine = { ...settings.statusLine, type: "command", command };
-  writeSettings(settings);
-  return existing ? `Connected. Your own status line still shows: ${existing}` : "Connected";
-}
+const cacheDir = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "hivekeeper");
+const cacheFile = (source: Source) => path.join(cacheDir(), `${source.id}.json`);
 
-/** Puts the user's status line back as it was. */
-export function disconnectClaude(): string {
-  const settings = readSettings();
-  const command = settings.statusLine?.command;
-  if (!command?.startsWith(COMMAND)) return "Not connected";
-  const existing = command.slice(COMMAND.length).match(/^ --then (.+)$/s)?.[1];
-  if (existing) settings.statusLine = { ...settings.statusLine, command: unquote(existing) };
-  else delete settings.statusLine;
-  writeSettings(settings);
-  return "Disconnected";
-}
-
-function isConnected(): boolean {
+function load(source: Source): { read: string; plans: Reading } | null {
   try {
-    return readSettings().statusLine?.command?.startsWith(COMMAND) ?? false;
-  } catch {
-    return false;
-  }
-}
-
-const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
-const unquote = (text: string) => text.slice(1, -1).replaceAll(`'\\''`, "'");
-
-function readSettings(): Settings {
-  if (!fs.existsSync(settingsFile())) return {};
-  try {
-    return JSON.parse(fs.readFileSync(settingsFile(), "utf8")) as Settings;
-  } catch {
-    throw new HiveError(`${settingsFile()} isn't valid JSON, so it was left alone`);
-  }
-}
-
-function writeSettings(settings: Settings): void {
-  // Settings are often a link into a dotfiles folder. Write to the real file and keep the link.
-  const file = fs.existsSync(settingsFile()) ? fs.realpathSync(settingsFile()) : settingsFile();
-  writeJson(file, settings);
-}
-
-function readJson<T>(file: string): T | null {
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+    const saved = JSON.parse(fs.readFileSync(cacheFile(source), "utf8"));
+    return Array.isArray(saved.plans) ? saved : null;
   } catch {
     return null;
   }
 }
 
-function writeJson(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  const mode = fs.existsSync(file) ? fs.statSync(file).mode : 0o600;
-  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode });
-  fs.renameSync(temporary, file);
+function save(source: Source, plans: Reading): void {
+  const temporary = `${cacheFile(source)}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify({ read: iso(Date.now()), plans }, null, 2), { mode: 0o600 });
+  fs.renameSync(temporary, cacheFile(source));
 }
 
 function iso(time: number): string {
