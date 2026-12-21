@@ -1,0 +1,103 @@
+import type { Answer, Answers, Priority, Review, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
+
+export type * from "../../src/types.ts";
+export { quietFor } from "../../src/types.ts";
+
+export interface Board {
+  project: { name: string; prefix: string };
+  tickets: Ticket[];
+  reviews: ReviewSummary[];
+  problems: { file: string; message: string }[];
+}
+
+export interface Change {
+  ticket: Ticket;
+  warnings: string[];
+}
+
+export interface Draft {
+  title: string;
+  what: string;
+  criteria: string[];
+  state: State;
+  priority: Priority;
+  tags: string[];
+}
+
+export const STATES: { id: State; label: string; empty: string }[] = [
+  { id: "backlog", label: "Backlog", empty: "Ideas and follow-ups land here" },
+  { id: "ready", label: "Ready", empty: "Nothing for an agent to pick up" },
+  { id: "doing", label: "In progress", empty: "Nobody is working right now" },
+  { id: "review", label: "Your review", empty: "Nothing is waiting for you" },
+  { id: "done", label: "Done", empty: "Nothing finished yet" },
+  { id: "dropped", label: "Dropped", empty: "Nothing dropped" },
+];
+
+export const PRIORITIES: Priority[] = ["urgent", "high", "medium", "low"];
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+    });
+  } catch {
+    throw new ApiError("The board's server isn't running. Start it again with: hive board", 0);
+  }
+  const value = await response.json();
+  if (!response.ok) throw new ApiError(value.error ?? response.statusText, response.status);
+  return value as T;
+}
+
+export const getBoard = () => call<Board>("GET", "/api/board");
+export const getUsage = () => call<Usage>("GET", "/api/usage");
+export const createTicket = (draft: Draft) => call<Change>("POST", "/api/tickets", draft);
+export interface AnswerPatch {
+  /** Only the fields that changed. The server merges them. */
+  items?: Record<string, Partial<Answer>>;
+  notes?: string;
+  finished?: boolean;
+}
+
+export const getReview = (id: string) => call<Review & { docs: Record<string, string> }>("GET", `/api/reviews/${id}`);
+export const sendAnswers = (id: string, patch: AnswerPatch) => call<Answers>("PATCH", `/api/reviews/${id}`, patch);
+export const pictureUrl = (id: string, src: string) => `/api/reviews/${id}/picture?src=${encodeURIComponent(src)}`;
+export const patchTicket = (id: string, patch: object) => call<Change>("PATCH", `/api/tickets/${id}`, patch);
+
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+
+export function until(iso: string): string {
+  const minutes = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
+}
+
+export function ago(iso: string): string {
+  const minutes = (Date.parse(iso) - Date.now()) / 60_000;
+  if (Number.isNaN(minutes)) return "";
+  if (minutes > -1) return "just now";
+  if (minutes > -60) return relative.format(Math.round(minutes), "minute");
+  if (minutes > -60 * 24) return relative.format(Math.round(minutes / 60), "hour");
+  return relative.format(Math.round(minutes / 60 / 24), "day");
+}
+
+/** `claude-code/claude-opus-5-6` is long for a card. The model is the part that differs. */
+export function shortActor(actor: string): string {
+  return actor.split("/").at(-1)!.replace(/^claude-(?=.)(?!code$)/, "");
+}
+
+export function vendor(actor: string): string {
+  if (actor.startsWith("claude")) return "claude";
+  if (actor.startsWith("antigravity")) return "antigravity";
+  return actor === "human" ? "human" : "other";
+}
