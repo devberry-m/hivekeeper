@@ -145,3 +145,17 @@ export function quietFor(ticket: Ticket, now = Date.now()): number {
   const last = Date.parse(ticket.log.at(-1)?.at ?? ticket.claimed_at);
   return now - last > QUIET_AFTER ? now - last : 0;
 }
+
+/** One line in the list of projects. */
+export interface Project {
+  key: string;
+  name: string;
+  /** Its folder, with ~ for the home folder. */
+  root: string;
+  /** Tickets and reviews waiting for the user. */
+  waiting: number;
+  doing: number;
+  ready: number;
+  /** Why it can't be read, or empty. */
+  problem: string;
+}

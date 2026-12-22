@@ -30,7 +30,7 @@ export function init(root: string, options: Partial<Config>): string[] {
     );
     written.push("hive/config.yml");
   }
-  update(root, "hive/.gitignore", () => ".board\n.lock\n.lock.steal\n*.tmp\n", written);
+  update(root, "hive/.gitignore", () => ".lock\n.lock.steal\n*.tmp\n", written);
 
   // An OKF bundle needs an index at its root. It doesn't list tickets, so branches never conflict over it.
   update(root, "hive/index.md", (text) => text || INDEX, written);

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { HUMAN } from "./actor.ts";
 import { HiveError, type Change, type Fields, type NewTicket, type Store } from "./store.ts";
+import { listProjects, openProject } from "./projects.ts";
 import { IMAGE_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
 import type { State } from "./types.ts";
 import { readUsage, refreshUsage } from "./usage.ts";
@@ -32,10 +33,14 @@ export interface Running {
   close: () => Promise<void>;
 }
 
-export async function serve(store: Store, port?: number): Promise<Running> {
-  const listeners = new Set<http.ServerResponse>();
+/** Pages listening for changes, by project folder. A folder is watched only while a page is open on it. */
+type Rooms = Map<string, { listeners: Set<http.ServerResponse>; stop: () => void }>;
+
+/** `home` is the project shown at an address that doesn't name one. */
+export async function serve(home: Store, port?: number): Promise<Running> {
+  const rooms: Rooms = new Map();
   const server = http.createServer((request, response) => {
-    handle(store, listeners, request, response).catch((error: unknown) => {
+    handle(home, rooms, request, response).catch((error: unknown) => {
       const known = error instanceof HiveError;
       if (!known) console.error(error);
       send(response, known ? error.status : 500, { error: known ? error.message : "Something went wrong" });
@@ -43,27 +48,15 @@ export async function serve(store: Store, port?: number): Promise<Running> {
   });
 
   const actual = await listen(server, port);
-  fs.mkdirSync(store.ticketsDir, { recursive: true });
-  let pending: NodeJS.Timeout | undefined;
-  // The lock comes and goes with every write, and the write itself is what matters.
-  const watcher = fs.watch(path.dirname(store.ticketsDir), { recursive: true }, (_event, name) => {
-    if (name && /(^|[\\/])\.(lock|board)|\.tmp$/.test(name)) return;
-    clearTimeout(pending);
-    pending = setTimeout(() => {
-      for (const listener of listeners) listener.write("event: change\ndata: {}\n\n");
-    }, 60);
-  });
   const heartbeat = setInterval(() => {
-    for (const listener of listeners) listener.write(": still here\n\n");
+    for (const { listeners } of rooms.values()) for (const listener of listeners) listener.write(": still here\n\n");
   }, 25_000);
 
   return {
     url: `http://127.0.0.1:${actual}/`,
     close: () => {
-      clearTimeout(pending);
       clearInterval(heartbeat);
-      watcher.close();
-      for (const listener of listeners) listener.end();
+      for (const { stop } of rooms.values()) stop();
       return new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();
@@ -72,7 +65,38 @@ export async function serve(store: Store, port?: number): Promise<Running> {
   };
 }
 
-/** A port the user chose must work. The default moves up if another project's board has it. */
+function listenTo(store: Store, rooms: Rooms, response: http.ServerResponse): void {
+  let room = rooms.get(store.root);
+  if (!room) {
+    const listeners = new Set<http.ServerResponse>();
+    fs.mkdirSync(store.ticketsDir, { recursive: true });
+    let pending: NodeJS.Timeout | undefined;
+    // The lock comes and goes with every write, and the write itself is what matters.
+    const watcher = fs.watch(path.dirname(store.ticketsDir), { recursive: true }, (_event, name) => {
+      if (name && /(^|[\\/])\.lock|\.tmp$/.test(name)) return;
+      clearTimeout(pending);
+      pending = setTimeout(() => {
+        for (const listener of listeners) listener.write("event: change\ndata: {}\n\n");
+      }, 60);
+    });
+    // The folder may be deleted while it is watched.
+    watcher.on("error", () => {});
+    room = { listeners, stop: () => { clearTimeout(pending); watcher.close(); } };
+    rooms.set(store.root, room);
+  }
+  const { listeners, stop } = room;
+  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+  response.write("retry: 1000\n\n");
+  listeners.add(response);
+  response.on("close", () => {
+    listeners.delete(response);
+    if (listeners.size) return;
+    stop();
+    rooms.delete(store.root);
+  });
+}
+
+/** A port the user chose must work. The default moves up if something else has it. */
 async function listen(server: http.Server, port?: number): Promise<number> {
   for (let candidate = port ?? DEFAULT_PORT; ; candidate++) {
     try {
@@ -94,8 +118,8 @@ async function listen(server: http.Server, port?: number): Promise<number> {
 }
 
 async function handle(
-  store: Store,
-  listeners: Set<http.ServerResponse>,
+  home: Store,
+  rooms: Rooms,
   request: http.IncomingMessage,
   response: http.ServerResponse,
 ): Promise<void> {
@@ -103,9 +127,15 @@ async function handle(
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(request.headers.host ?? "")) {
     throw new HiveError("Unexpected Host header", 403);
   }
-  const { pathname, searchParams } = new URL(request.url ?? "/", "http://localhost");
+  const { pathname: address, searchParams } = new URL(request.url ?? "/", "http://localhost");
   const method = request.method ?? "GET";
-  if (!pathname.startsWith("/api/")) return sendFile(response, pathname);
+  if (!address.startsWith("/api/")) return sendFile(response, /^\/p\/[\w-]+\/?$/.test(address) ? "/" : address);
+  if (method === "GET" && address === "/api/projects") return send(response, 200, listProjects());
+  if (method === "GET" && address === "/api/about") return send(response, 200, { pid: process.pid });
+
+  const named = /^\/api\/p\/([\w-]+)(\/.+)$/.exec(address);
+  const store = named ? openProject(named[1]!) : home;
+  const pathname = named ? `/api${named[2]}` : address;
 
   if (method === "GET" && pathname === "/api/board") {
     const { git: _git, ...project } = store.config;
@@ -113,7 +143,6 @@ async function handle(
     const { reviews, problems: more } = new Reviews(store).list();
     return send(response, 200, { project, tickets, reviews, problems: [...problems, ...more] });
   }
-  if (method === "GET" && pathname === "/api/about") return send(response, 200, { root: store.root, pid: process.pid });
   if (method === "GET" && pathname === "/api/usage") {
     // Answers with what is known now. The page asks again while `refreshing` is true.
     void refreshUsage();
@@ -126,13 +155,7 @@ async function handle(
     const found = reviews.get(review[1]!);
     return send(response, 200, { ...found, docs: reviews.docs(found) });
   }
-  if (method === "GET" && pathname === "/api/events") {
-    response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-    response.write("retry: 1000\n\n");
-    listeners.add(response);
-    response.on("close", () => listeners.delete(response));
-    return;
-  }
+  if (method === "GET" && pathname === "/api/events") return listenTo(store, rooms, response);
 
   // Browsers won't send this content type to another origin without asking first, and we never agree.
   if (method !== "GET" && request.headers["content-type"] !== "application/json") {

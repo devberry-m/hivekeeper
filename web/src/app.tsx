@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentChildren } from "preact";
 import { Activity } from "./activity.tsx";
 import {
-  ApiError, STATES, ago, getBoard, patchTicket, quietFor, shortActor, vendor, type Board, type Change, type ReviewSummary, type State, type Ticket,
+  ApiError, EVENTS, STATES, ago, getBoard, patchTicket, quietFor, shortActor, vendor, type Board, type Change, type ReviewSummary, type State, type Ticket,
 } from "./api.ts";
 import { NewTicket } from "./new-ticket.tsx";
+import { ProjectPicker } from "./projects.tsx";
 import { ReviewList, ReviewPage } from "./review.tsx";
 import { TicketPanel } from "./ticket-panel.tsx";
 import { ThemePicker } from "./theme.tsx";
@@ -40,7 +41,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const events = new EventSource("/api/events");
+    const events = new EventSource(EVENTS);
     // Fires on every reconnect too, which catches up on anything missed while disconnected.
     events.onopen = () => {
       setLive(true);
@@ -59,6 +60,8 @@ export function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Escape closes the project list first, and nothing behind it.
+      if (document.querySelector(":popover-open")) return;
       const target = event.target as HTMLElement;
       if (event.key === "Escape" && !creating && !selected.startsWith("review/") && !target.closest("textarea, dialog")) return select("");
       if (event.ctrlKey || event.metaKey || event.altKey || target.closest("input, textarea, select, dialog")) return;
@@ -117,7 +120,7 @@ export function App() {
     <>
       <header class="topbar">
         <img src="/icon.svg" alt="" width="26" height="26" />
-        <h1>{board?.project.name ?? "Hivekeeper"}</h1>
+        <ProjectPicker name={board?.project.name ?? "Hivekeeper"} />
         <nav class="tabs" aria-label="Views">
           {tab("board", "Board")}
           {tab("reviews", openReviews.length ? `Reviews (${openReviews.length})` : "Reviews")}

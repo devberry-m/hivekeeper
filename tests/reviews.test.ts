@@ -82,9 +82,9 @@ test("one command makes a review with a working link, and --wait returns when th
   const { store } = setUp(t);
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   const hive = async (...args: string[]) => (await promisify(execFile)(process.execPath, [cli, ...args], { cwd: store.root })).stdout;
-  const { url, deck } = JSON.parse(await hive("review", "new", "Pick", "--image", "in.png", "--json"));
+  const { url } = JSON.parse(await hive("review", "new", "Pick", "--image", "in.png", "--json"));
   try {
-    const address = new URL(`/api/reviews/${deck.id}`, url);
+    const address = url.replace("/p/", "/api/p/").replace("#review/", "reviews/");
     assert.equal((await fetch(address)).status, 200);
     const waiting = hive("review", "pick", "--wait");
     const send = (body: object) => fetch(address, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

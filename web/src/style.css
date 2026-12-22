@@ -52,6 +52,21 @@ textarea { width: 100%; resize: vertical; }
 
 .topbar { display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .topbar h1 { font-size: 16px; font-weight: 650; white-space: nowrap; }
+.picker { display: flex; align-items: center; gap: 8px; background: none; border-color: transparent; font-weight: inherit; padding: 4px 8px; margin: 0 -8px; }
+.picker::after { content: ""; width: 6px; height: 6px; margin-top: -3px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.badge { background: var(--accent); color: var(--on-accent); border-radius: 9px; padding: 0 6px; font-size: 12px; line-height: 18px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#projects {
+  position: fixed; inset: 50px auto auto 12px; margin: 0; padding: 6px; width: min(440px, calc(100vw - 24px)); max-height: 70vh; overflow: auto;
+  background: var(--raised); color: var(--text); border: 1px solid var(--line-strong); border-radius: 10px;
+}
+#projects a { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; padding: 8px 10px; border-radius: 6px; color: var(--muted); font-size: 13px; text-decoration: none; }
+#projects a:hover { background: var(--surface); }
+#projects a[aria-current] { background: var(--base); }
+#projects strong { color: var(--text); font-size: 14px; font-weight: 600; }
+#projects .needs { color: var(--accent); }
+#projects span:not(.where) { text-align: right; }
+#projects .where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar input { width: 190px; }
 .tabs { display: flex; gap: 2px; margin-left: 10px; }
 .tabs button { background: none; border-color: transparent; color: var(--muted); }

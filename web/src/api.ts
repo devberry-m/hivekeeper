@@ -1,4 +1,4 @@
-import type { Answer, Answers, Priority, Review, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
+import type { Answer, Answers, Priority, Review, Project, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
 
 export type * from "../../src/types.ts";
 export { quietFor } from "../../src/types.ts";
@@ -58,9 +58,15 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return value as T;
 }
 
-export const getBoard = () => call<Board>("GET", "/api/board");
+/** The project this page shows. Empty at the plain address, which shows the one the board was started in. */
+export const PROJECT = /^\/p\/([^/]+)/.exec(location.pathname)?.[1] ?? "";
+const API = PROJECT ? `/api/p/${PROJECT}` : "/api";
+export const EVENTS = `${API}/events`;
+
+export const getProjects = () => call<Project[]>("GET", "/api/projects");
+export const getBoard = () => call<Board>("GET", `${API}/board`);
 export const getUsage = () => call<Usage>("GET", "/api/usage");
-export const createTicket = (draft: Draft) => call<Change>("POST", "/api/tickets", draft);
+export const createTicket = (draft: Draft) => call<Change>("POST", `${API}/tickets`, draft);
 export interface AnswerPatch {
   /** Only the fields that changed. The server merges them. */
   items?: Record<string, Partial<Answer>>;
@@ -68,10 +74,10 @@ export interface AnswerPatch {
   finished?: boolean;
 }
 
-export const getReview = (id: string) => call<Review & { docs: Record<string, string> }>("GET", `/api/reviews/${id}`);
-export const sendAnswers = (id: string, patch: AnswerPatch) => call<Answers>("PATCH", `/api/reviews/${id}`, patch);
-export const pictureUrl = (id: string, src: string) => `/api/reviews/${id}/picture?src=${encodeURIComponent(src)}`;
-export const patchTicket = (id: string, patch: object) => call<Change>("PATCH", `/api/tickets/${id}`, patch);
+export const getReview = (id: string) => call<Review & { docs: Record<string, string> }>("GET", `${API}/reviews/${id}`);
+export const sendAnswers = (id: string, patch: AnswerPatch) => call<Answers>("PATCH", `${API}/reviews/${id}`, patch);
+export const pictureUrl = (id: string, src: string) => `${API}/reviews/${id}/picture?src=${encodeURIComponent(src)}`;
+export const patchTicket = (id: string, patch: object) => call<Change>("PATCH", `${API}/tickets/${id}`, patch);
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
 

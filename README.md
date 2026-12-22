@@ -44,6 +44,9 @@ hive board
 `hive init` adds a few lines to `AGENTS.md`, and makes `CLAUDE.md` import it. Now ask your agent to pick up the
 next ticket. `hive help` lists every command, and `hive guide` prints the workflow agents follow.
 
+One board shows all your projects. A project joins the list the first time you use `hive` in it, and the board
+tells you when another one is waiting for you.
+
 ## Reviews
 
 An agent describes a review in a short file, or passes pictures straight to `hive review new`, and gives you

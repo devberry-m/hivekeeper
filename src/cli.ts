@@ -8,7 +8,8 @@ import { detectActor } from "./actor.ts";
 import { guide } from "./guide.ts";
 import { init } from "./init.ts";
 import { Reviews, renderAnswers } from "./reviews.ts";
-import { ensure, find, forget, record } from "./running.ts";
+import { listProjects, notice, remember } from "./projects.ts";
+import { ensure, find, forget, pageOf, record } from "./running.ts";
 import { serve } from "./server.ts";
 import {
   HiveError, Store, byPriority, findRoot, nextReady, openDependencies, type Change, type Fields,
@@ -20,7 +21,8 @@ const HELP = `hive: shared tickets for people and coding agents
 
   hive                          What is in progress, in review and ready
   hive init                     Set up this folder  [--name, --prefix, --git agents|off]
-  hive board                    Open the live board  [--port 4680, --no-open, --stop]
+  hive board                    Open the live board, for all your projects  [--port 4680, --no-open, --stop]
+  hive projects                 Your projects, and what waits for you in each
   hive guide                    The workflow, written for agents
 
   hive new "Title"              [-d summary, --what text, --ac criterion, -p priority, -t tag,
@@ -89,10 +91,12 @@ async function run(): Promise<void> {
   }
   if (command === "init") return runInit();
   if (command === "usage") return runUsage();
+  if (command === "projects") return showProjects();
 
   const root = findRoot(process.cwd());
   if (!root) throw new HiveError("no Hivekeeper project here. Run: hive init");
   const store = new Store(root);
+  notice(root);
   const actor = detectActor(opts.as);
   const id = () => need(args[0], "a ticket id");
 
@@ -222,26 +226,40 @@ function duration(ms: number): string {
   return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
 }
 
+function showProjects(): void {
+  const projects = listProjects();
+  if (opts.json) return json(projects);
+  if (!projects.length) return print("No projects yet. In a project's folder, run: hive init");
+  const width = Math.max(...projects.map((project) => project.name.length));
+  for (const { name, root, waiting, doing, ready, problem } of projects) {
+    const counts = [waiting && `${waiting} for you`, doing && `${doing} in progress`, ready && `${ready} ready`].filter(Boolean).join(", ");
+    print(`${styleText("bold", name.padEnd(width))}  ${styleText("dim", root)}  ${problem ? styleText("red", problem) : counts}`);
+  }
+}
+
 async function runBoard(store: Store): Promise<void> {
   const port = opts.port === undefined ? undefined : Number(opts.port);
   if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port < 65536)) {
     throw new HiveError(`"${opts.port}" is not a port`);
   }
-  const running = await find(store);
+  const running = await find();
   if (opts.stop) {
     if (running) process.kill(running.pid);
     return print(running ? "Stopped the board" : "The board isn't running");
   }
+  remember(store.root);
   if (running) {
-    print(`${store.config.name} board is already running: ${running.url}`);
-    if (!opts["no-open"]) openBrowser(running.url);
+    const page = pageOf(running, store.root);
+    print(`The board is already running: ${page}`);
+    if (!opts["no-open"]) openBrowser(page);
     return;
   }
-  const { url } = await serve(store, port);
-  record(store, url);
+  const board = await serve(store, port);
+  const url = pageOf(board, store.root);
+  record(board.url);
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.once(signal, () => {
-      forget(store);
+      forget();
       process.exit(0);
     });
   }
@@ -286,7 +304,7 @@ async function runReview(store: Store, args: string[]): Promise<void> {
     if (opts.ticket && typeof deck === "object" && deck) deck = { ...deck, ticket: opts.ticket };
     const base = quick || what === "-" ? process.cwd() : path.dirname(path.resolve(what));
     const created = reviews.create(deck, base, detectActor(opts.as));
-    const url = `${(await ensure(store)).url}#review/${created.deck.id}`;
+    const url = `${pageOf(await ensure(store.root), store.root)}#review/${created.deck.id}`;
     if (opts.json) return json({ ...created, url });
     print(`Review ready: ${created.deck.title}\n${url}\nWait for the answers with: hive review ${created.deck.id} --wait`);
     return;
