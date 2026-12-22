@@ -29,7 +29,7 @@ or schedule agents after that. The tools you already use do that well.
 You need Node 22.18 or later.
 
 ```sh
-git clone https://github.com/m-devberry/hivekeeper.git
+git clone https://github.com/devberry-m/hivekeeper.git
 cd hivekeeper
 npm install && npm run build && npm link
 ```
@@ -38,7 +38,7 @@ Then, in your own project:
 
 ```sh
 hive init
-hive new "Import records from CSV" --ac "Rejects a file with missing columns"
+hive new "<what needs doing>" --ac "<how you'll know it's done>"
 hive board
 ```
 
