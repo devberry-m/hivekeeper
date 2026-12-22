@@ -102,9 +102,9 @@ all your agents one shared knowledge base. This is optional, and each works full
 - **Interlocutor holds what was learned:** how your machines are set up, fixes worth remembering and how options
   compared, kept in one place for every project.
 
-There is nothing to connect. Set up both, and an agent can pick up a ticket here and look up what is already known
+Neither needs any setup for the other. With both, an agent can pick up a ticket here and look up what is already known
 there. Interlocutor tells agents not to record what a ticket already says, so the two don't repeat each other. Both keep
-plain Markdown in the same open format.
+plain Markdown in the same open format, and in a new project their questions come together.
 
 ## How it works
 
@@ -119,7 +119,7 @@ hive/
 
 - **Rules warn and never block.** Any ticket can move to any state. Unfinished criteria or open dependencies are
   noted in its log. The one refusal is claiming a ticket that another session holds, and `--take` overrides it.
-- **Files are the only state.** Tickets follow the [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format),
+- **Files are the only state.** Tickets follow the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format),
   so you can read, search, edit and version them without Hivekeeper. It keeps fields it doesn't know.
 - **Agents can work at the same time.** Writes are atomic and take a short lock, and `hive next --claim` picks and
   claims in one step.
