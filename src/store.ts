@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Document, parse } from "yaml";
 import { HUMAN, type Actor } from "./actor.ts";
+import { elsewhere, namesElsewhere, sharedGitDir, type Elsewhere } from "./branches.ts";
 import { SECTION, setSection } from "./sections.ts";
 import {
   appendLog, isPriority, isState, parseFile, renderFile, setCriterion, toTicket, type TicketFile,
@@ -119,11 +120,28 @@ export class Store {
     return { tickets, problems };
   }
 
+  /** What other branches know that this one doesn't. Asks git, so it isn't part of every read. */
+  elsewhere(tickets = this.read().tickets): Elsewhere {
+    return elsewhere(this.root, tickets);
+  }
+
+  /** The most important ready ticket that nobody has moved on with in another branch. */
+  next(): Ticket | undefined {
+    const { tickets } = this.read();
+    const ready = tickets.filter((ticket) => ticket.state === "ready");
+    if (!ready.length) return undefined;
+    const taken = new Set(this.elsewhere(tickets).tickets.filter((ticket) => ticket.state !== "ready" || ticket.claimed_by).map((ticket) => ticket.id));
+    return nextReady(tickets, taken);
+  }
+
   /** Accepts `HK-007`, `hk-7` or `7`. */
   get(ref: string, tickets = this.read().tickets): Ticket {
     const id = this.normaliseId(ref);
     const ticket = tickets.find((item) => item.id === id);
-    if (!ticket) throw new HiveError(`no ticket ${id}`, 404);
+    if (!ticket) {
+      const other = this.elsewhere(tickets).tickets.find((item) => item.id === id);
+      throw new HiveError(other ? `${id} is only on the branch ${other.branch}` : `no ticket ${id}`, 404);
+    }
     return ticket;
   }
 
@@ -138,7 +156,7 @@ export class Store {
     if (!title) throw new HiveError("a ticket needs a title");
     if (input.state !== undefined) checkState(input.state);
     if (input.priority !== undefined) checkPriority(input.priority);
-    return this.locked(() => {
+    return this.lockedEverywhere(() => {
       const { tickets } = this.read();
       const id = this.nextId();
       const depends = (input.depends_on ?? []).map((ref) => this.normaliseId(ref));
@@ -204,6 +222,9 @@ export class Store {
         );
       }
       const warnings = waitingOn(ticket, tickets);
+      const other = this.elsewhere(tickets).tickets.find((item) => item.id === ticket.id);
+      if (other?.claimed_by) warnings.push(`claimed by ${other.claimed_by} on the branch ${other.branch}`);
+      else if (other && other.state !== ticket.state) warnings.push(`already ${other.state} on the branch ${other.branch}`);
       if (mine && ticket.state === "doing") return warnings;
       this.setClaim(file, actor);
       file.meta.set("state", "doing");
@@ -223,8 +244,8 @@ export class Store {
 
   /** Picks and claims in one step, so two agents asking at once get different tickets. */
   claimNext(actor: Actor): Change | null {
-    return this.locked(() => {
-      const next = nextReady(this.read().tickets);
+    return this.lockedEverywhere(() => {
+      const next = this.next();
       return next ? this.claim(next.id, actor) : null;
     });
   }
@@ -351,12 +372,25 @@ export class Store {
     return [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
   }
 
-  /** Reads file names, not contents, so an unreadable ticket still keeps its number. */
+  /** Reads file names, not contents, so an unreadable ticket still keeps its number. Other branches count too. */
   private nextId(): string {
     const pattern = new RegExp(`^${this.config.prefix}-(\\d+)`, "i");
     const names = fs.existsSync(this.ticketsDir) ? fs.readdirSync(this.ticketsDir) : [];
-    const highest = Math.max(0, ...names.map((name) => Number(pattern.exec(name)?.[1] ?? 0)));
+    const highest = [...names, ...namesElsewhere(this.root)].reduce((most, name) => Math.max(most, Number(pattern.exec(name)?.[1] ?? 0)), 0);
     return this.normaliseId(String(highest + 1));
+  }
+
+  /** Also holds off the project's other worktrees, which have a lock of their own. */
+  private lockedEverywhere<T>(work: () => T): T {
+    const shared = sharedGitDir(this.root);
+    if (!shared) return this.locked(work);
+    const lock = path.join(shared, "hivekeeper.lock");
+    acquire(lock);
+    try {
+      return this.locked(work);
+    } finally {
+      fs.rmSync(lock, { force: true });
+    }
   }
 
   private depth = 0;
@@ -429,9 +463,9 @@ export function byPriority(a: Ticket, b: Ticket): number {
   );
 }
 
-export function nextReady(tickets: Ticket[]): Ticket | undefined {
+export function nextReady(tickets: Ticket[], taken = new Set<string>()): Ticket | undefined {
   return tickets
-    .filter((item) => item.state === "ready" && !item.claimed_by && !openDependencies(item, tickets).length)
+    .filter((item) => item.state === "ready" && !item.claimed_by && !taken.has(item.id) && !openDependencies(item, tickets).length)
     .sort(byPriority)[0];
 }
 

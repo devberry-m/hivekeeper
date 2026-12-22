@@ -13,7 +13,9 @@ export function detectActor(as: string | undefined, env: NodeJS.ProcessEnv = pro
     ? { name: "antigravity", session: env.ANTIGRAVITY_CONVERSATION_ID }
     : env.CLAUDECODE
       ? { name: "claude-code", session: env.CLAUDE_CODE_SESSION_ID ?? "" }
-      : HUMAN;
+      : env.CODEX_THREAD_ID
+        ? { name: "codex", session: env.CODEX_THREAD_ID }
+        : HUMAN;
   const name = (as || env.HIVE_ACTOR || harness.name).trim().replace(/\s+/g, "-").replace(/:+$/, "");
   return { name, session: name === HUMAN.name ? "" : harness.session.slice(0, 8) };
 }

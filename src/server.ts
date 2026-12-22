@@ -4,9 +4,10 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { HUMAN } from "./actor.ts";
+import { installedAgents, startAgent } from "./agents.ts";
 import { HiveError, type Change, type Fields, type NewTicket, type Store } from "./store.ts";
 import { listProjects, openProject } from "./projects.ts";
-import { IMAGE_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
+import { IMAGE_TYPES, MEDIA_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
 import type { State } from "./types.ts";
 import { readUsage, refreshUsage } from "./usage.ts";
 
@@ -133,6 +134,8 @@ async function handle(
   if (method === "GET" && address === "/api/projects") return send(response, 200, listProjects());
   if (method === "GET" && address === "/api/about") return send(response, 200, { pid: process.pid });
 
+  if (method === "GET" && address === "/api/agents") return send(response, 200, installedAgents());
+
   const named = /^\/api\/p\/([\w-]+)(\/.+)$/.exec(address);
   const store = named ? openProject(named[1]!) : home;
   const pathname = named ? `/api${named[2]}` : address;
@@ -141,17 +144,18 @@ async function handle(
     const { git: _git, ...project } = store.config;
     const { tickets, problems } = store.read();
     const { reviews, problems: more } = new Reviews(store).list();
-    return send(response, 200, { project, tickets, reviews, problems: [...problems, ...more] });
+    const { tickets: elsewhere, clashes } = store.elsewhere(tickets);
+    return send(response, 200, { project, tickets, elsewhere, reviews, problems: [...problems, ...clashes, ...more] });
   }
   if (method === "GET" && pathname === "/api/usage") {
     // Answers with what is known now. The page asks again while `refreshing` is true.
     void refreshUsage();
     return send(response, 200, readUsage());
   }
-  const review = /^\/api\/reviews\/([\w.-]+)(\/picture)?$/.exec(pathname);
+  const review = /^\/api\/reviews\/([\w.-]+)(\/file)?$/.exec(pathname);
   if (method === "GET" && review) {
     const reviews = new Reviews(store);
-    if (review[2]) return sendPicture(response, reviews.picture(review[1]!, searchParams.get("src") ?? ""));
+    if (review[2]) return sendReviewFile(request, response, reviews.file(review[1]!, searchParams.get("src") ?? ""));
     const found = reviews.get(review[1]!);
     return send(response, 200, { ...found, docs: reviews.docs(found) });
   }
@@ -168,6 +172,10 @@ async function handle(
   }
   if (method === "PATCH" && review && !review[2]) {
     return send(response, 200, new Reviews(store).answer(review[1]!, (await readJson(request)) as AnswerPatch).answers);
+  }
+  const starting = /^\/api\/tickets\/([\w-]+)\/start$/.exec(pathname)?.[1];
+  if (method === "POST" && starting) {
+    return send(response, 200, await startAgent(store, starting, (await readJson(request)).tool));
   }
   const id = /^\/api\/tickets\/([\w-]+)$/.exec(pathname)?.[1];
   if (method === "PATCH" && id) {
@@ -212,15 +220,38 @@ function send(response: http.ServerResponse, status: number, value: unknown): vo
   response.end(JSON.stringify(value));
 }
 
-function sendPicture(response: http.ServerResponse, file: string): void {
-  response.writeHead(200, {
-    "content-type": IMAGE_TYPES[path.extname(file).toLowerCase()]!,
+/** Browsers ask for parts of a clip, and can't skip around in one that only comes whole. */
+function sendReviewFile(request: http.IncomingMessage, response: http.ServerResponse, file: string): void {
+  const { size } = fs.statSync(file);
+  const asked = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? "");
+  let start = 0;
+  let end = size - 1;
+  if (asked && (asked[1] || asked[2])) {
+    // "-500" is the last 500 bytes, and "500-" is everything from there on.
+    start = asked[1] ? Number(asked[1]) : Math.max(0, size - Number(asked[2]));
+    if (asked[1] && asked[2]) end = Math.min(end, Number(asked[2]));
+    if (start > end) {
+      response.writeHead(416, { "content-range": `bytes */${size}` });
+      return void response.end();
+    }
+    response.statusCode = 206;
+    response.setHeader("content-range", `bytes ${start}-${end}/${size}`);
+  }
+  response.writeHead(response.statusCode, {
+    "content-type": { ...IMAGE_TYPES, ...MEDIA_TYPES }[path.extname(file).toLowerCase()]!,
+    "content-length": Math.max(0, end - start + 1),
+    "accept-ranges": "bytes",
     "cache-control": "no-cache",
     "x-content-type-options": "nosniff",
     // An SVG opened on its own is a page. This stops it running scripts here.
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
   });
-  fs.createReadStream(file).pipe(response);
+  if (!size) return void response.end();
+  // Players drop a request part way when the user skips. That is no reason to keep the file open.
+  const stream = fs.createReadStream(file, { start, end });
+  stream.on("error", () => response.destroy());
+  response.on("close", () => stream.destroy());
+  stream.pipe(response);
 }
 
 function sendFile(response: http.ServerResponse, pathname: string): void {
@@ -235,7 +266,7 @@ function sendFile(response: http.ServerResponse, pathname: string): void {
     "cache-control": "no-cache",
     "x-content-type-options": "nosniff",
     "content-security-policy":
-      "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   });
   fs.createReadStream(file).pipe(response);
 }

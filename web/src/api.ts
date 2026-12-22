@@ -1,4 +1,4 @@
-import type { Answer, Answers, Priority, Review, Project, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
+import type { AgentTool, Answer, Answers, Priority, Review, Project, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
 
 export type * from "../../src/types.ts";
 export { quietFor } from "../../src/types.ts";
@@ -6,6 +6,8 @@ export { quietFor } from "../../src/types.ts";
 export interface Board {
   project: { name: string; prefix: string };
   tickets: Ticket[];
+  /** Tickets that are missing here, or have moved on in another branch. */
+  elsewhere: Ticket[];
   reviews: ReviewSummary[];
   problems: { file: string; message: string }[];
 }
@@ -65,6 +67,8 @@ export const EVENTS = `${API}/events`;
 
 export const getProjects = () => call<Project[]>("GET", "/api/projects");
 export const getBoard = () => call<Board>("GET", `${API}/board`);
+export const getAgents = () => call<AgentTool[]>("GET", "/api/agents");
+export const startAgent = (id: string, tool: string) => call<Change>("POST", `${API}/tickets/${id}/start`, { tool });
 export const getUsage = () => call<Usage>("GET", "/api/usage");
 export const createTicket = (draft: Draft) => call<Change>("POST", `${API}/tickets`, draft);
 export interface AnswerPatch {
@@ -76,7 +80,7 @@ export interface AnswerPatch {
 
 export const getReview = (id: string) => call<Review & { docs: Record<string, string> }>("GET", `${API}/reviews/${id}`);
 export const sendAnswers = (id: string, patch: AnswerPatch) => call<Answers>("PATCH", `${API}/reviews/${id}`, patch);
-export const pictureUrl = (id: string, src: string) => `${API}/reviews/${id}/picture?src=${encodeURIComponent(src)}`;
+export const fileUrl = (id: string, src: string) => `${API}/reviews/${id}/file?src=${encodeURIComponent(src)}`;
 export const patchTicket = (id: string, patch: object) => call<Change>("PATCH", `${API}/tickets/${id}`, patch);
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
@@ -105,5 +109,6 @@ export function shortActor(actor: string): string {
 export function vendor(actor: string): string {
   if (actor.startsWith("claude")) return "claude";
   if (actor.startsWith("antigravity")) return "antigravity";
+  if (actor.startsWith("codex")) return "codex";
   return actor === "human" ? "human" : "other";
 }

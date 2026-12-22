@@ -5,7 +5,7 @@
 Hivekeeper gives you and your coding agents one shared place for tickets, handoffs and decisions. Agents
 use a small command line tool, you use a live board, and everything is plain Markdown and YAML in your project.
 
-It works with Claude Code and Antigravity, and with anything else that can read `AGENTS.md` and run a command.
+It works with Claude Code, Codex and Antigravity, and with anything else that can read `AGENTS.md` and run a command.
 
 ![The board, with a ticket open showing its handoff note and acceptance criteria](docs/board.png)
 
@@ -18,10 +18,11 @@ designs described in a terminal.
 - **Tickets** hold what needs doing, how to tell it's done, and a log of who did what.
 - **Claims** stop two sessions starting the same ticket.
 - **Handoffs** say where things stand, so any later session can carry on. Tickets that go quiet are pointed out.
-- **Reviews** put options, pictures, comparisons and documents on a page where you rate, pick and comment.
-- **Usage** shows how much of your Claude and Antigravity limits is left, and when they reset.
+- **Reviews** put options, pictures, sound, video, comparisons and documents on a page where you rate, pick and comment.
+- **Usage** shows how much of your Claude, Codex and Antigravity limits is left, and when they reset.
 
-Hivekeeper doesn't start, supervise or schedule agents. The tools you already use do that well.
+A ready ticket has a button to open Claude Code, Codex or Antigravity on it. Hivekeeper doesn't supervise, retry
+or schedule agents after that. The tools you already use do that well.
 
 ## Get started
 
@@ -47,12 +48,19 @@ next ticket. `hive help` lists every command, and `hive guide` prints the workfl
 One board shows all your projects. A project joins the list the first time you use `hive` in it, and the board
 tells you when another one is waiting for you.
 
+### Starting an agent
+
+Open a ready ticket on the board and choose an agent. It opens in a terminal, in the project's folder, and is told
+which ticket to work on. On Linux this uses your default terminal. To use another one, or on a system where none is
+found, set `HIVE_TERMINAL` before `hive board` to a command that takes a program to run, such as `kitty` or
+`alacritty -e`.
+
 ## Reviews
 
-An agent describes a review in a short file, or passes pictures straight to `hive review new`, and gives you
+An agent describes a review in a short file, or passes pictures and clips straight to `hive review new`, and gives you
 the link. Answers save as you go, and the agent can wait for you to finish.
 
-![A review page with three calendar layouts; one is picked and one rejected](docs/review.png)
+![A review page with three calendar layouts and one of them selected](docs/review.png)
 
 ## How it works
 
@@ -75,13 +83,15 @@ hive/
 - **Git is up to you.** `git: agents` in the config tells agents to branch, commit and merge by themselves.
   `git: off`, the default, tells them to leave it alone.
 
-Two branches or clones can still create the same ticket number. `hive doctor` finds these after a merge.
+**Branches.** The board also shows tickets that other local branches and worktrees have moved on with or added, and
+`hive next` skips the ones being worked on there. A new ticket gets a number no branch has used. Two clones that
+haven't fetched from each other can still pick the same one, which `hive doctor` finds.
 
 ### Usage limits
 
-The board and `hive usage` ask Claude Code and Antigravity through their own usage commands, about every five
+The board and `hive usage` ask Claude Code, Codex and Antigravity through their own CLIs, about every five
 minutes while the board is in view. That uses nothing from your plan, needs no setup, and never reads your
-credentials. A model with its own weekly limit is listed separately.
+credentials. Codex requires a signed-in CLI with app-server support. A model with its own weekly limit is listed separately.
 
 ## Development
 

@@ -74,6 +74,7 @@ export function toTicket(source: string, file: string): Ticket {
     log: readLog(body),
     rev: createHash("sha256").update(source).digest("hex").slice(0, 12),
     file,
+    branch: "",
   };
 }
 

@@ -12,7 +12,7 @@ import { listProjects, notice, remember } from "./projects.ts";
 import { ensure, find, forget, pageOf, record } from "./running.ts";
 import { serve } from "./server.ts";
 import {
-  HiveError, Store, byPriority, findRoot, nextReady, openDependencies, type Change, type Fields,
+  HiveError, Store, byPriority, findRoot, openDependencies, type Change, type Fields,
 } from "./store.ts";
 import { STATES, percent, quietFor, type Priority, type ReviewSummary, type State, type Ticket } from "./types.ts";
 import { readUsage, refreshUsage } from "./usage.ts";
@@ -41,11 +41,11 @@ const HELP = `hive: shared tickets for people and coding agents
   hive done <id>                [-m outcome]
 
   hive review new <deck.yml>    Ask the user to choose or comment, and print a link  [--ticket id]
-  hive review new "Title"       The same from files alone  [--image file, --doc file, -d intro]
+  hive review new "Title"       The same from files alone  [--image file, --media file, --doc file, -d intro]
   hive review <name>            The answers so far  [--wait until the user finishes]
   hive review                   Reviews and how far along they are
 
-  hive usage                    Claude and Antigravity plan limits  [--refresh]
+  hive usage                    Claude, Codex and Antigravity plan limits  [--refresh]
 
   hive doctor                   Look for unreadable files, repeated ids and missing dependencies
 
@@ -61,7 +61,7 @@ function readArgs() {
         all: { type: "boolean" }, ac: { type: "string", multiple: true }, as: { type: "string" },
         claim: { type: "boolean" }, dep: { type: "string", multiple: true },
         description: { type: "string", short: "d" }, git: { type: "string" },
-        doc: { type: "string", multiple: true }, image: { type: "string", multiple: true },
+        doc: { type: "string", multiple: true }, image: { type: "string", multiple: true }, media: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" }, json: { type: "boolean" },
         message: { type: "string", short: "m" }, milestone: { type: "string" }, name: { type: "string" },
         "no-open": { type: "boolean" }, port: { type: "string" }, prefix: { type: "string" },
@@ -146,7 +146,7 @@ async function run(): Promise<void> {
         const change = store.claimNext(actor);
         return change ? report(change, "claimed") : nothingReady();
       }
-      const ticket = nextReady(store.read().tickets);
+      const ticket = store.next();
       if (!ticket) return nothingReady();
       return opts.json ? json(ticket) : print(line(ticket, []));
     }
@@ -176,7 +176,7 @@ async function run(): Promise<void> {
       return runReview(store, args);
     case "doctor": {
       const { tickets, problems } = store.read();
-      problems.push(...new Reviews(store).list().problems);
+      problems.push(...store.elsewhere(tickets).clashes, ...new Reviews(store).list().problems);
       if (opts.json) json(problems);
       else if (!problems.length) print(`${tickets.length} tickets, no problems`);
       else for (const problem of problems) print(`${problem.file}: ${problem.message}`);
@@ -205,7 +205,7 @@ async function runUsage(): Promise<void> {
   const usage = readUsage();
   if (opts.json) return json(usage);
   const width = Math.max(0, ...usage.plans.flatMap((plan) => plan.windows.map((window) => window.name.length)));
-  if (!usage.plans.length && !usage.hints.length) print("Neither claude nor agy is installed, so there are no limits to show");
+  if (!usage.plans.length && !usage.hints.length) print("No limits to show. Install claude, codex or agy");
   for (const plan of usage.plans) {
     print(`${styleText("bold", plan.name)}${styleText("dim", `  read ${duration(Date.now() - Date.parse(plan.read))} ago`)}`);
     for (const window of plan.windows) {
@@ -278,8 +278,8 @@ async function runReview(store: Store, args: string[]): Promise<void> {
   }
 
   if (args[0] === "new") {
-    const what = need(args.slice(1).join(" "), "a deck file, or a title with --image or --doc");
-    const quick = opts.image || opts.doc;
+    const what = need(args.slice(1).join(" "), "a deck file, or a title with --image, --media or --doc");
+    const quick = opts.image || opts.media || opts.doc;
     let deck: unknown;
     if (quick) {
       const named = (file: string) => path.parse(file).name.replace(/[-_]+/g, " ");
@@ -288,12 +288,13 @@ async function runReview(store: Store, args: string[]): Promise<void> {
         intro: text(opts.description),
         items: [
           ...(opts.image ?? []).map((image) => ({ title: named(image), image })),
+          ...(opts.media ?? []).map((clip) => ({ title: named(clip), media: [clip] })),
           ...(opts.doc ?? []).map((doc) => ({ title: named(doc), doc })),
         ],
       };
     } else {
       if (what !== "-" && !fs.existsSync(what)) {
-        throw new HiveError(`no file ${what}. For a review without a deck file, add --image or --doc`);
+        throw new HiveError(`no file ${what}. For a review without a deck file, add --image, --media or --doc`);
       }
       try {
         deck = parse(what === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(what, "utf8"));
@@ -335,8 +336,10 @@ function showStatus(store: Store): void {
   const { tickets, problems } = store.read();
   const open = new Reviews(store).list().reviews.filter((item) => !item.finished);
   const inState = (state: State) => tickets.filter((item) => item.state === state).sort(byPriority);
+  const { tickets: others, clashes } = store.elsewhere(tickets);
+  problems.push(...clashes);
   if (opts.json) {
-    return json({ project: store.config, reviews: open, doing: inState("doing"), review: inState("review"), ready: inState("ready"), problems });
+    return json({ elsewhere: others, project: store.config, reviews: open, doing: inState("doing"), review: inState("review"), ready: inState("ready"), problems });
   }
   print(styleText("bold", store.config.name));
   const groups: [string, State][] = [["In progress", "doing"], ["Waiting for review", "review"], ["Ready", "ready"]];
@@ -352,6 +355,8 @@ function showStatus(store: Store): void {
     }
     if (items.length > 10) print(styleText("dim", `  and ${items.length - 10} more: hive list --state ${state}`));
   }
+  if (others.length) print(`\n${styleText("bold", "On other branches")}`);
+  for (const item of others) print(`  ${line(item, [])}${styleText("dim", `  ${item.state} on ${item.branch}`)}`);
   if (open.length) print(`\n${styleText("bold", "Reviews waiting for the user")}`);
   for (const item of open) print(`  ${reviewLine(item)}`);
   print(styleText("dim", `\n${inState("backlog").length} in backlog, ${inState("done").length} done`));

@@ -11,7 +11,7 @@ Work in this project is tracked as tickets in \`hive/tickets/\`, through the \`h
 
 - Starting a session: run \`hive\` to see what is in progress and what is ready.
 - Before your first change to a ticket: run \`hive guide\` for the short workflow.
-- Sign your commands: \`--as claude-code/<model>\` or \`--as antigravity/<model>\`.
+- Sign your commands: \`--as claude-code/<model>\`, \`--as codex/<model>\` or \`--as antigravity/<model>\`.
 ${END}`;
 
 /** Adds the block, or refreshes it in place, leaving the rest of the file alone. */
@@ -68,8 +68,15 @@ Put options, pictures, before and after comparisons and documents on a review pa
               images: [shots/side.png, { src: shots/side-open.png, label: Open }]
             - title: Spacing
               compare: [{ src: old.png, label: Before }, { src: new.png, label: After }]
+            - title: Alert sound
+              media: [{ src: soft.mp3, label: Soft }, { src: sharp.mp3, label: Sharp }]
             - title: Full write-up
               doc: docs/menu.md
+
+\`media\` plays mp3, wav, ogg, opus, m4a, flac, mp4 and webm files.
+
+For mutually exclusive options, add \`choice: single\` beside \`items\` in that section. One pick answers
+the whole section. Omit it for independent feedback. A flat deck can also use it at the top level.
 
 It prints a link: give that to the user. \`hive review <name> --wait\` returns once they finish, and prints
 their answers; run it in the background. Without \`--wait\` it prints what they have answered so far.

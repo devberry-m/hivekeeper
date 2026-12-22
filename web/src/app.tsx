@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentChildren } from "preact";
 import { Activity } from "./activity.tsx";
 import {
-  ApiError, EVENTS, STATES, ago, getBoard, patchTicket, quietFor, shortActor, vendor, type Board, type Change, type ReviewSummary, type State, type Ticket,
+  ApiError, EVENTS, STATES, ago, getBoard, patchTicket, quietFor, shortActor, startAgent, vendor, type AgentTool, type Board, type Change, type ReviewSummary, type State, type Ticket,
 } from "./api.ts";
 import { NewTicket } from "./new-ticket.tsx";
 import { ProjectPicker } from "./projects.tsx";
@@ -12,6 +12,8 @@ import { ThemePicker } from "./theme.tsx";
 import { UsageBar } from "./usage-bar.tsx";
 
 const DONE_LIMIT = 15;
+/** Other branches change without touching the files this page is told about. */
+const LOOK_AGAIN = 30_000;
 
 export interface Toast {
   text: string;
@@ -49,7 +51,8 @@ export function App() {
     };
     events.addEventListener("change", () => void refresh());
     events.onerror = () => setLive(false);
-    return () => events.close();
+    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, LOOK_AGAIN);
+    return () => { clearInterval(timer); events.close(); };
   }, [refresh]);
 
   useEffect(() => {
@@ -97,8 +100,24 @@ export function App() {
     [refresh],
   );
 
+  const start = useCallback(async (id: string, tool: AgentTool) => {
+    try {
+      await startAgent(id, tool.id);
+      setToast({ text: `Opened ${tool.name} on ${id} in a terminal`, tone: "note" });
+      await refresh();
+    } catch (error) {
+      setToast({ text: (error as Error).message, tone: "error" });
+    }
+  }, [refresh]);
+
   const tickets = board?.tickets ?? [];
-  const visible = useMemo(() => tickets.filter((ticket) => matches(ticket, query)), [tickets, query]);
+  /** What this branch has, then what only other branches have. */
+  const everywhere = useMemo(() => {
+    const here = new Set(tickets.map((ticket) => ticket.id));
+    return [...tickets, ...(board?.elsewhere ?? []).filter((ticket) => !here.has(ticket.id))];
+  }, [board]);
+  const ahead = useMemo(() => new Map((board?.elsewhere ?? []).map((ticket) => [ticket.id, ticket])), [board]);
+  const visible = useMemo(() => everywhere.filter((ticket) => matches(ticket, query)), [everywhere, query]);
   const reviews = board?.reviews ?? [];
   const openReviews = reviews.filter((item) => !item.finished);
   const reviewId = selected.startsWith("review/") ? selected.slice("review/".length) : "";
@@ -109,8 +128,8 @@ export function App() {
   const tab = (id: typeof view, label: string) => (
     <button aria-current={(reviewId ? "reviews" : view) === id ? "page" : undefined} onClick={() => go(id)}>{label}</button>
   );
-  const current = tickets.find((ticket) => ticket.id === selected);
-  const dropped = tickets.filter((ticket) => ticket.state === "dropped").length;
+  const current = everywhere.find((ticket) => ticket.id === selected);
+  const dropped = everywhere.filter((ticket) => ticket.state === "dropped").length;
 
   useEffect(() => {
     if (board) document.title = `${board.project.name} · Hivekeeper`;
@@ -118,65 +137,69 @@ export function App() {
 
   return (
     <>
-      <header class="topbar">
-        <img src="/icon.svg" alt="" width="26" height="26" />
-        <ProjectPicker name={board?.project.name ?? "Hivekeeper"} />
+      <header class="sidebar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="26" height="26" />
+          <ProjectPicker name={board?.project.name ?? "Hivekeeper"} />
+        </div>
+        <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
         <nav class="tabs" aria-label="Views">
           {tab("board", "Board")}
           {tab("reviews", openReviews.length ? `Reviews (${openReviews.length})` : "Reviews")}
           {tab("activity", "Activity")}
         </nav>
-        <span class="spacer" />
-        {!live && <span class="offline" role="status">Disconnected, retrying</span>}
         {!reviewId && <input
           ref={search} type="search" placeholder="Filter  /" aria-label="Filter tickets" value={query}
           onInput={(event) => setQuery(event.currentTarget.value)}
         />}
+        <span class="spacer" />
+        {!live && <span class="offline" role="status">Disconnected, retrying</span>}
         <ThemePicker />
-        <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
       </header>
 
-      {board && board.problems.length > 0 && (
-        <details class="problems">
-          <summary>{board.problems.length === 1 ? "1 ticket file needs attention" : `${board.problems.length} ticket files need attention`}</summary>
-          <ul>{board.problems.map((item) => <li key={item.file + item.message}><code>{item.file}</code> {item.message}</li>)}</ul>
-        </details>
-      )}
-
-      <div class="workspace">
-        {reviewId && <ReviewPage key={reviewId} id={reviewId} version={version} openTicket={(id) => { setView("board"); select(id); }} />}
-        <main hidden={reviewId !== ""}>
-          {board && view === "reviews" && <ReviewList reviews={reviews} open={(id) => select(`review/${id}`)} />}
-          {board && view === "activity" && <Activity tickets={visible} open={select} />}
-          {board && view === "board" && (
-            <>
-              <div class="board">
-                {STATES.filter((state) => state.id !== "dropped" || showDropped).map((state) => (
-                  <Column
-                    key={state.id} state={state} tickets={visible.filter((ticket) => ticket.state === state.id)}
-                    all={tickets} filtered={query.trim() !== ""} selected={selected} open={select}
-                    move={(id) => void apply(id, { state: state.id })}
-                  >
-                    {state.id === "review" && openReviews.length > 0 && openReviews.map((item) => (
-                      <ReviewCard key={item.id} review={item} open={() => select(`review/${item.id}`)} />
-                    ))}
-                  </Column>
-                ))}
-              </div>
-              {(dropped > 0 || showDropped) && (
-                <button class="quiet" onClick={() => setShowDropped(!showDropped)}>
-                  {showDropped ? "Hide dropped tickets" : `Show dropped tickets (${dropped})`}
-                </button>
-              )}
-            </>
-          )}
-        </main>
-        {current && (
-          <TicketPanel key={current.id} ticket={current} tickets={tickets} reviews={reviews.filter((item) => item.ticket === current.id)} apply={apply} open={select} close={() => select("")} />
+      <div class="page">
+        {board && board.problems.length > 0 && (
+          <details class="problems">
+            <summary>{board.problems.length === 1 ? "1 ticket file needs attention" : `${board.problems.length} ticket files need attention`}</summary>
+            <ul>{board.problems.map((item) => <li key={item.file + item.message}><code>{item.file}</code> {item.message}</li>)}</ul>
+          </details>
         )}
-      </div>
 
-      <UsageBar />
+        <div class="workspace">
+          {reviewId && <ReviewPage key={reviewId} id={reviewId} version={version} openTicket={(id) => { setView("board"); select(id); }} />}
+          <main hidden={reviewId !== ""}>
+            {board && view === "reviews" && <ReviewList reviews={reviews} open={(id) => select(`review/${id}`)} />}
+            {board && view === "activity" && <Activity tickets={visible} open={select} />}
+            {board && view === "board" && (
+              <>
+                <div class="board">
+                  {STATES.filter((state) => state.id !== "dropped" || showDropped).map((state) => (
+                    <Column
+                      key={state.id} state={state} tickets={visible.filter((ticket) => ticket.state === state.id)}
+                      all={tickets} ahead={ahead} filtered={query.trim() !== ""} selected={selected} open={select}
+                      move={(id) => void apply(id, { state: state.id })}
+                    >
+                      {state.id === "review" && openReviews.length > 0 && openReviews.map((item) => (
+                        <ReviewCard key={item.id} review={item} open={() => select(`review/${item.id}`)} />
+                      ))}
+                    </Column>
+                  ))}
+                </div>
+                {(dropped > 0 || showDropped) && (
+                  <button class="quiet" onClick={() => setShowDropped(!showDropped)}>
+                    {showDropped ? "Hide dropped tickets" : `Show dropped tickets (${dropped})`}
+                  </button>
+                )}
+              </>
+            )}
+          </main>
+          {current && (
+            <TicketPanel key={current.id} ticket={current} ahead={ahead.get(current.id)} tickets={tickets} reviews={reviews.filter((item) => item.ticket === current.id)} apply={apply} start={start} open={select} close={() => select("")} />
+          )}
+        </div>
+
+        <UsageBar />
+      </div>
 
       {creating && (
         <NewTicket
@@ -208,7 +231,7 @@ function useSelected(): [string, (id: string) => void] {
 }
 
 function matches(ticket: Ticket, query: string): boolean {
-  const haystack = [ticket.id, ticket.title, ticket.description, ticket.milestone, ticket.claimed_by, ticket.priority, ...ticket.tags]
+  const haystack = [ticket.id, ticket.title, ticket.description, ticket.milestone, ticket.claimed_by, ticket.priority, ticket.branch, ...ticket.tags]
     .join(" ").toLowerCase();
   return query.toLowerCase().split(/\s+/).every((word) => haystack.includes(word));
 }
@@ -220,6 +243,8 @@ interface ColumnProps {
   state: { id: State; label: string; empty: string };
   tickets: Ticket[];
   all: Ticket[];
+  /** Newer copies on other branches, by id. */
+  ahead: Map<string, Ticket>;
   filtered: boolean;
   selected: string;
   open: (id: string) => void;
@@ -228,7 +253,7 @@ interface ColumnProps {
   children?: ComponentChildren;
 }
 
-function Column({ state, tickets, all, filtered, selected, open, move, children }: ColumnProps) {
+function Column({ state, tickets, all, ahead, filtered, selected, open, move, children }: ColumnProps) {
   const extra = Array.isArray(children) ? children.length : 0;
   const [over, setOver] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -255,7 +280,7 @@ function Column({ state, tickets, all, filtered, selected, open, move, children 
       <h2>{state.label} <span class="count">{tickets.length + extra}</span></h2>
       <div class="cards">
         {children}
-        {shown.map((ticket) => <Card key={ticket.id} ticket={ticket} all={all} active={ticket.id === selected} open={open} />)}
+        {shown.map((ticket) => <Card key={ticket.id} ticket={ticket} ahead={ahead.get(ticket.id)} all={all} active={ticket.id === selected} open={open} />)}
         {tickets.length + extra === 0 && <p class="empty">{filtered ? "No matches" : state.empty}</p>}
         {shown.length < sorted.length && (
           <button class="quiet" onClick={() => setExpanded(true)}>Show {sorted.length - shown.length} more</button>
@@ -265,13 +290,13 @@ function Column({ state, tickets, all, filtered, selected, open, move, children 
   );
 }
 
-function Card({ ticket, all, active, open }: { ticket: Ticket; all: Ticket[]; active: boolean; open: (id: string) => void }) {
+function Card({ ticket, ahead, all, active, open }: { ticket: Ticket; ahead: Ticket | undefined; all: Ticket[]; active: boolean; open: (id: string) => void }) {
   const done = ticket.criteria.filter((item) => item.done).length;
   const closed = ticket.state === "done" || ticket.state === "dropped";
   const waiting = closed ? [] : waitingOn(ticket, all);
   return (
     <article
-      class={`card ${active ? "active" : ""}`} draggable
+      class={`card ${active ? "active" : ""} ${ticket.branch ? "away" : ""}`} draggable={!ticket.branch}
       onDragStart={(event) => event.dataTransfer?.setData("text/plain", ticket.id)}
       onClick={() => open(ticket.id)}
     >
@@ -284,6 +309,7 @@ function Card({ ticket, all, active, open }: { ticket: Ticket; all: Ticket[]; ac
       {ticket.criteria.length > 0 && !closed && done > 0 && (
         <div class="bar"><span style={{ width: `${(done / ticket.criteria.length) * 100}%` }} /></div>
       )}
+      {ahead && <p class="branch">{ahead.state === ticket.state || ticket.branch ? "" : `${STATES.find((state) => state.id === ahead.state)?.label} `}on {ahead.branch}</p>}
       {waiting.length > 0 && <p class="waiting">Waits on {waiting.join(", ")}</p>}
       {ticket.claimed_by && (
         <p class="claim"><Agent name={ticket.claimed_by} />{" "}

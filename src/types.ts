@@ -40,12 +40,14 @@ export interface Ticket {
   /** Changes whenever the file does. Editors send it back to detect a conflict. */
   rev: string;
   file: string;
+  /** The other git branch it was read from, or empty for the one that is checked out here. */
+  branch: string;
 }
 
 export const VERDICTS = ["pick", "shortlist", "tweak", "reject"] as const;
 export type Verdict = (typeof VERDICTS)[number];
 
-/** `src` is a path from the project root. */
+/** `src` is a path from the project root. Also used for sound and video. */
 export interface Picture {
   src: string;
   label: string;
@@ -56,6 +58,8 @@ export interface ReviewItem {
   title: string;
   text: string;
   images: Picture[];
+  /** Sound and video clips. */
+  media: Picture[];
   /** Empty, or exactly two pictures of the same thing. */
   compare: Picture[];
   /** A Markdown file, as a path from the project root. */
@@ -69,7 +73,7 @@ export interface Deck {
   ticket: string;
   author: string;
   created: string;
-  sections: { title: string; intro: string; items: ReviewItem[] }[];
+  sections: { title: string; intro: string; choice?: "single"; items: ReviewItem[] }[];
 }
 
 export interface Answer {
@@ -146,6 +150,12 @@ export function quietFor(ticket: Ticket, now = Date.now()): number {
   return now - last > QUIET_AFTER ? now - last : 0;
 }
 
+/** An agent the board can open on a ticket. */
+export interface AgentTool {
+  id: string;
+  name: string;
+}
+
 /** One line in the list of projects. */
 export interface Project {
   key: string;
@@ -158,4 +168,29 @@ export interface Project {
   ready: number;
   /** Why it can't be read, or empty. */
   problem: string;
+}
+
+export function isAnswered(answer: Answer | undefined): boolean {
+  return !!answer && (answer.stars > 0 || answer.verdict !== "" || answer.comment.trim() !== "");
+}
+
+/** A single-choice section contributes one question, regardless of option comments. */
+export function reviewProgress(sections: Deck["sections"], answers: Answers) {
+  let answered = 0;
+  let total = 0;
+  const unanswered = new Set<string>();
+  for (const section of sections) {
+    if (section.choice === "single") {
+      total++;
+      if (section.items.some(item => answers.items[item.id]?.verdict === "pick")) answered++;
+      else for (const item of section.items) unanswered.add(item.id);
+    } else {
+      total += section.items.length;
+      for (const item of section.items) {
+        if (isAnswered(answers.items[item.id])) answered++;
+        else unanswered.add(item.id);
+      }
+    }
+  }
+  return { answered, total, unanswered };
 }

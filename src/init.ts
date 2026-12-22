@@ -35,7 +35,7 @@ export function init(root: string, options: Partial<Config>): string[] {
   // An OKF bundle needs an index at its root. It doesn't list tickets, so branches never conflict over it.
   update(root, "hive/index.md", (text) => text || INDEX, written);
 
-  // Antigravity reads AGENTS.md. Claude Code reads CLAUDE.md, which can import it.
+  // Codex and Antigravity read AGENTS.md. Claude Code reads CLAUDE.md, which can import it.
   update(root, "AGENTS.md", withBlock, written);
   update(root, "CLAUDE.md", (text) => {
     if (/^@(\.\/)?AGENTS\.md\s*$/m.test(text)) return text;

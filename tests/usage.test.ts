@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { percent, type Usage } from "../src/types.ts";
-import { parseAntigravity, parseClaude } from "../src/usage.ts";
+import { parseAntigravity, parseClaude, parseCodex } from "../src/usage.ts";
 
 const limit = (group: string, used: number, resets: string, model?: string) => ({
   kind: group, group, percent: used, resets_at: resets, scope: model ? { model: { display_name: model } } : null,
@@ -36,6 +36,7 @@ test("Antigravity's report becomes percent used", () => {
 test("an unexpected report is not a crash", () => {
   for (const text of ["", "Please sign in", "{}", '{"usage_report":null}', claudeSays()]) {
     assert.equal(parseClaude(text), null);
+    assert.equal(parseCodex(text), null);
     assert.equal(parseAntigravity(text), null);
   }
 });
@@ -62,8 +63,37 @@ test("tools are asked once, failures keep the last numbers, and past windows rea
   const after = await usage("--refresh");
   assert.deepEqual(after.plans[0]!.windows, windows);
   assert.deepEqual(after.hints, []);
+
+  fs.writeFileSync(path.join(dir, "codex"), `#!/bin/sh
+[ "$1" = app-server ] || exit 1
+read -r init
+echo '{"id":1,"result":{}}'
+read -r ready
+read -r request
+case "$request" in
+  *account/rateLimits/read*) echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":80,"windowDurationMins":300,"resetsAt":1}}}}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const codex = (await usage()).plans.find(plan => plan.name === "Codex");
+  assert.deepEqual(codex?.windows, [{ name: "5-hour", used: 0, resets: "" }]);
+  fs.unlinkSync(path.join(dir, "codex"));
+  assert.deepEqual((await usage("--refresh")).plans.find(plan => plan.name === "Codex"), codex);
 });
 
 test("almost full never reads as full", () => {
   assert.deepEqual([0, 0.2, 41.6, 99.5, 100].map(percent), ["0%", "1%", "42%", "99%", "100%"]);
+});
+
+test("Codex lists separate limits without repeating the legacy bucket", () => {
+  const primary = { usedPercent: 32, windowDurationMins: 300, resetsAt: 1800000000 };
+  const rateLimits = { primary };
+  const result = { rateLimits, rateLimitsByLimitId: {
+    codex: rateLimits, other: { limitName: "Other", secondary: { usedPercent: 0, windowDurationMins: 10080 } },
+  } };
+  assert.deepEqual(parseCodex(JSON.stringify({ id: 2, result })), [
+    { name: "Codex", windows: [{ name: "5-hour", used: 32, resets: "2027-01-15T08:00:00Z" }] },
+    { name: "Codex: Other", windows: [{ name: "Weekly", used: 0, resets: "" }] },
+  ]);
+  assert.equal(parseCodex('{"id":2,"result":{"rateLimits":{"primary":null}}}'), null);
 });

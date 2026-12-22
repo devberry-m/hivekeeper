@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { VERDICTS } from "../../src/types.ts";
+import { reviewProgress, VERDICTS } from "../../src/types.ts";
 import {
-  ago, getReview, pictureUrl, type Answer, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary, type Verdict,
+  ago, getReview, fileUrl, type Answer, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary, type Verdict,
 } from "./api.ts";
 import { Agent } from "./app.tsx";
 import { Markdown } from "./markdown.tsx";
@@ -14,7 +14,6 @@ const FILTERS: [Filter, string][] = [
   ["all", "All"], ["unanswered", "Unanswered"], ["pick", "Picks"], ["shortlist", "Shortlist"], ["tweak", "Tweaks"], ["commented", "Commented"],
 ];
 
-const answeredBy = (answer: Answer) => answer.stars > 0 || answer.verdict !== "" || answer.comment.trim() !== "";
 const itemsOf = (deck: Deck) => deck.sections.flatMap((section) => section.items);
 const cardId = (item: string) => `item-${item}`;
 
@@ -56,13 +55,13 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
   const [zoom, setZoom] = useState<{ pictures: Picture[]; index: number } | null>(null);
   const items = itemsOf(deck);
   const of = (item: string) => answers.items[item] ?? NO_ANSWER;
-  const answered = items.filter((item) => answeredBy(of(item.id)));
-  const fits = (name: Filter, answer: Answer) =>
-    name === "all" || (name === "unanswered" ? !answeredBy(answer) : name === "commented" ? answer.comment.trim() !== "" : answer.verdict === name);
+  const { answered, total, unanswered } = reviewProgress(deck.sections, answers);
+  const fits = (name: Filter, id: string, answer: Answer) =>
+    name === "all" || (name === "unanswered" ? unanswered.has(id) : name === "commented" ? answer.comment.trim() !== "" : answer.verdict === name);
 
   /** The list is fixed when a filter is chosen, so a card never disappears while it is being answered. */
   const choose = (name: Filter) =>
-    setFilter({ name, ids: name === "all" ? null : new Set(items.filter((item) => fits(name, of(item.id))).map((item) => item.id)) });
+    setFilter({ name, ids: name === "all" ? null : new Set(items.filter((item) => fits(name, item.id, of(item.id))).map((item) => item.id)) });
   const shown = (item: ReviewItem) => !filter.ids || filter.ids.has(item.id);
   const jump = (target: string) => {
     if (filter.ids) setFilter({ name: "all", ids: null });
@@ -77,7 +76,7 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
   return (
     <div class="review">
       <div class="review-bar">
-        <strong>{answered.length} of {items.length} answered</strong>
+        <strong>{answered} of {total} answered</strong>
         <div class="filters" role="group" aria-label="Show">
           {FILTERS.map(([name, label]) => <button key={name} aria-pressed={filter.name === name} onClick={() => choose(name)}>{label}</button>)}
         </div>
@@ -91,12 +90,15 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
       <div class="review-body">
         {deck.sections.length > 1 && (
           <nav class="contents" aria-label="Sections">
-            {deck.sections.map((section, index) => (
-              <button key={index} class="quiet" onClick={() => jump(`section-${index}`)}>
-                {section.title || `Part ${index + 1}`}
-                <span class="count">{section.items.filter((item) => answeredBy(of(item.id))).length}/{section.items.length}</span>
-              </button>
-            ))}
+            {deck.sections.map((section, index) => {
+              const count = reviewProgress([section], answers);
+              return (
+                <button key={index} class="quiet" onClick={() => jump(`section-${index}`)}>
+                  {section.title || `Part ${index + 1}`}
+                  <span class="count">{count.answered}/{count.total}</span>
+                </button>
+              );
+            })}
           </nav>
         )}
         <div class="review-main">
@@ -116,11 +118,20 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
               <section key={index} id={`section-${index}`}>
                 {section.title && <h3>{section.title}</h3>}
                 {section.intro && <Markdown text={section.intro} />}
+                {section.choice && <p class="muted">Choose one option. Picking another replaces your selection.</p>}
                 <div class="items">
                   {visible.map((item) => (
                     <Item
-                      key={item.id} deck={deck.id} item={item} doc={docs[item.doc]} answer={of(item.id)}
-                      set={(next, typing) => change({ items: { [item.id]: next } }, typing)} leave={() => void flush()}
+                      key={item.id} single={!!section.choice} deck={deck.id} item={item} doc={docs[item.doc]} answer={of(item.id)}
+                      set={(next, typing) => {
+                        const edits: Record<string, Partial<Answer>> = { [item.id]: next };
+                        if (section.choice && next.verdict === "pick") {
+                          for (const other of section.items) {
+                            if (other.id !== item.id && of(other.id).verdict === "pick") edits[other.id] = { verdict: "" };
+                          }
+                        }
+                        change({ items: edits }, typing);
+                      }} leave={() => void flush()}
                       zoom={(pictures, at) => setZoom({ pictures, index: at })}
                     />
                   ))}
@@ -158,6 +169,7 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
 }
 
 interface ItemProps {
+  single: boolean;
   deck: string;
   item: ReviewItem;
   doc: string | undefined;
@@ -167,7 +179,7 @@ interface ItemProps {
   zoom: (pictures: Picture[], index: number) => void;
 }
 
-function Item({ deck, item, doc, answer, set, leave, zoom }: ItemProps) {
+function Item({ single, deck, item, doc, answer, set, leave, zoom }: ItemProps) {
   const [view, setView] = useState(0);
   const picture = item.images[view];
   return (
@@ -177,7 +189,7 @@ function Item({ deck, item, doc, answer, set, leave, zoom }: ItemProps) {
       {picture && (
         <>
           <button class="picture" aria-label={`Enlarge ${picture.label || item.title}`} onClick={() => zoom(item.images, view)}>
-            <img src={pictureUrl(deck, picture.src)} alt={picture.label || item.title} loading="lazy" />
+            <img src={fileUrl(deck, picture.src)} alt={picture.label || item.title} loading="lazy" />
           </button>
           {item.images.length > 1 && (
             <div class="filters" role="group" aria-label="Pictures">
@@ -188,25 +200,45 @@ function Item({ deck, item, doc, answer, set, leave, zoom }: ItemProps) {
           )}
         </>
       )}
+      {item.media.map((clip) => <Clip key={clip.src} deck={deck} clip={clip} title={item.title} />)}
       {item.text && <Markdown text={item.text} />}
       {doc !== undefined && <div class="doc" tabIndex={0}><Markdown text={doc} /></div>}
       <div class="answer">
-        <div class="stars" role="group" aria-label="Rating">
-          {[1, 2, 3, 4, 5].map((n) => (
-            <button key={n} class={n <= answer.stars ? "on" : ""} aria-pressed={n === answer.stars} aria-label={`${n} of 5`}
-              onClick={() => set({ stars: answer.stars === n ? 0 : n })}>★</button>
-          ))}
-        </div>
-        <div class="verdicts" role="group" aria-label="Verdict">
-          {VERDICTS.map((verdict) => (
-            <button key={verdict} class={verdict} aria-pressed={answer.verdict === verdict}
-              onClick={() => set({ verdict: answer.verdict === verdict ? "" : verdict })}>{VERDICT_LABEL[verdict]}</button>
-          ))}
-        </div>
+        {single ? (
+          <div class="verdicts">
+            <button class="pick" aria-pressed={answer.verdict === "pick"}
+              onClick={() => set({ verdict: answer.verdict === "pick" ? "" : "pick" })}>
+              {answer.verdict === "pick" ? "Selected" : "Pick this option"}
+            </button>
+          </div>
+        ) : <>
+          <div class="stars" role="group" aria-label="Rating">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button key={n} class={n <= answer.stars ? "on" : ""} aria-pressed={n === answer.stars} aria-label={`${n} of 5`}
+                onClick={() => set({ stars: answer.stars === n ? 0 : n })}>★</button>
+            ))}
+          </div>
+          <div class="verdicts" role="group" aria-label="Verdict">
+            {VERDICTS.map((verdict) => (
+              <button key={verdict} class={verdict} aria-pressed={answer.verdict === verdict}
+                onClick={() => set({ verdict: answer.verdict === verdict ? "" : verdict })}>{VERDICT_LABEL[verdict]}</button>
+            ))}
+          </div>
+        </>}
         <textarea rows={2} placeholder="Comment" aria-label={`Comment on ${item.title}`} value={answer.comment}
           onInput={(event) => set({ comment: event.currentTarget.value }, true)} onBlur={leave} />
       </div>
     </article>
+  );
+}
+
+function Clip({ deck, clip, title }: { deck: string; clip: Picture; title: string }) {
+  const player = { src: fileUrl(deck, clip.src), controls: true, preload: "metadata", "aria-label": clip.label || title } as const;
+  return (
+    <figure class="clip">
+      {clip.label && <figcaption>{clip.label}</figcaption>}
+      {/\.(mp4|webm)$/i.test(clip.src) ? <video {...player} playsInline /> : <audio {...player} />}
+    </figure>
   );
 }
 
@@ -223,8 +255,8 @@ function Compare({ deck, before, after, zoom }: { deck: string; before: Picture;
         onPointerDown={(event) => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); follow(event); }}
         onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) follow(event); }}
       >
-        <img src={pictureUrl(deck, after.src)} alt={names[1]} draggable={false} />
-        <img src={pictureUrl(deck, before.src)} alt={names[0]} draggable={false} class="over" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }} />
+        <img src={fileUrl(deck, after.src)} alt={names[1]} draggable={false} />
+        <img src={fileUrl(deck, before.src)} alt={names[0]} draggable={false} class="over" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }} />
         <span class="divider" style={{ left: `${split}%` }} />
       </div>
       <div class="compare-row">
@@ -243,7 +275,7 @@ function Zoom({ deck, pictures, index, close }: { deck: string; pictures: Pictur
   useEffect(() => dialog.current?.showModal(), []);
   const step = (by: number) => setAt((value) => (value + by + pictures.length) % pictures.length);
   const picture = pictures[at]!;
-  const src = useMemo(() => pictureUrl(deck, picture.src), [deck, picture.src]);
+  const src = useMemo(() => fileUrl(deck, picture.src), [deck, picture.src]);
   return (
     <dialog ref={dialog} class="zoom" onClose={close} aria-label={picture.label || "Picture"}
       onKeyDown={(event) => {

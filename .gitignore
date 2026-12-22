@@ -3,3 +3,4 @@ dist/
 .lock
 .lock.steal
 *.tmp
+.obsidian/

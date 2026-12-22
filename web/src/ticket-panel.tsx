@@ -1,19 +1,22 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { getSection } from "../../src/sections.ts";
-import { PRIORITIES, STATES, ago, type Priority, type ReviewSummary, type State, type Ticket } from "./api.ts";
+import { PRIORITIES, STATES, ago, getAgents, type AgentTool, type Priority, type ReviewSummary, type State, type Ticket } from "./api.ts";
 import { Agent, waitingOn } from "./app.tsx";
 import { InlineMarkdown, Markdown } from "./markdown.tsx";
 
 interface Props {
   ticket: Ticket;
+  /** A newer copy on another branch. The ticket itself, when only that branch has it. */
+  ahead: Ticket | undefined;
   tickets: Ticket[];
   reviews: ReviewSummary[];
   apply: (id: string, patch: object) => Promise<boolean>;
+  start: (id: string, tool: AgentTool) => Promise<void>;
   open: (id: string) => void;
   close: () => void;
 }
 
-export function TicketPanel({ ticket, tickets, reviews, apply, open, close }: Props) {
+export function TicketPanel({ ticket, ahead, tickets, reviews, apply, start, open, close }: Props) {
   /** Holds the text and the version it was based on, so a newer version on disk is noticed on save. */
   const [draft, setDraft] = useState<{ title: string; text: string; rev: string } | null>(null);
   const [note, setNote] = useState("");
@@ -40,7 +43,7 @@ export function TicketPanel({ ticket, tickets, reviews, apply, open, close }: Pr
       <div class="panel-top">
         <span class="id">{ticket.id}</span>
         <span class="spacer" />
-        {!draft && <button onClick={() => setDraft({ title: ticket.title, text: ticket.body, rev: ticket.rev })}>Edit</button>}
+        {!draft && !ticket.branch && <button onClick={() => setDraft({ title: ticket.title, text: ticket.body, rev: ticket.rev })}>Edit</button>}
         <button onClick={close} aria-label="Close ticket">Close</button>
       </div>
 
@@ -53,8 +56,12 @@ export function TicketPanel({ ticket, tickets, reviews, apply, open, close }: Pr
           <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setDraft(null)}>Cancel</button></div>
         </form>
       ) : (
-        <>
+        <fieldset class="details" disabled={!!ticket.branch}>
           <h2>{ticket.title}</h2>
+          {ahead && <p class="branch">{ticket.branch
+            ? <>Only on the branch <code>{ahead.branch}</code>. Check it out to change this ticket.</>
+            : <>Newer on the branch <code>{ahead.branch}</code>: {STATES.find((state) => state.id === ahead.state)?.label.toLowerCase()}{ahead.claimed_by && <>, <Agent name={ahead.claimed_by} /></>}</>}
+          </p>}
           <div class="fields">
             <label>State
               <select value={ticket.state} onChange={(event) => void send({ state: event.currentTarget.value as State })}>
@@ -68,6 +75,7 @@ export function TicketPanel({ ticket, tickets, reviews, apply, open, close }: Pr
             </label>
           </div>
 
+          {ticket.state === "ready" && !ticket.claimed_by && !ahead && <StartAgent start={(tool) => start(ticket.id, tool)} />}
           {ticket.claimed_by && (
             <p class="claim">
               <Agent name={ticket.claimed_by} /> <time>claimed {ago(ticket.claimed_at)}</time>
@@ -126,9 +134,25 @@ export function TicketPanel({ ticket, tickets, reviews, apply, open, close }: Pr
             ))}</ol>
           </section>
           <p class="path"><code>{ticket.file}</code></p>
-        </>
+        </fieldset>
       )}
     </aside>
+  );
+}
+
+/** One button for each agent that is installed. */
+function StartAgent({ start }: { start: (tool: AgentTool) => Promise<void> }) {
+  const [agents, setAgents] = useState<AgentTool[]>([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => void getAgents().then(setAgents, () => {}), []);
+  if (!agents.length) return null;
+  return (
+    <section>
+      <h3>Start an agent on this</h3>
+      <div class="row wrap">{agents.map((tool) => (
+        <button key={tool.id} disabled={busy} onClick={() => { setBusy(true); void start(tool).finally(() => setBusy(false)); }}>{tool.name}</button>
+      ))}</div>
+    </section>
   );
 }
 

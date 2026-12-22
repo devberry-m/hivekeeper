@@ -30,7 +30,7 @@ test("a deck fills in what is left out and copies files from outside the project
   assert.equal(first!.images[0]!.src, "in.png");
   assert.equal(second!.images[0]!.src, `hive/reviews/${deck.id}/media/out.png`);
   fs.rmSync(outside, { recursive: true });
-  assert.equal(fs.readFileSync(reviews.picture(deck.id, second!.images[0]!.src), "utf8"), "outside");
+  assert.equal(fs.readFileSync(reviews.file(deck.id, second!.images[0]!.src), "utf8"), "outside");
   assert.deepEqual(reviews.get("pick-one").deck, deck);
 });
 
@@ -69,7 +69,7 @@ test("the server only hands out pictures the deck names, from inside the project
   const { deck } = reviews.create({ title: "Pick", items: [{ title: "A", image: "in.png" }] }, store.root, CLAUDE);
   const running = await serve(store, 0);
   t.after(() => running.close());
-  const get = (src: string) => fetch(new URL(`/api/reviews/${deck.id}/picture?src=${encodeURIComponent(src)}`, running.url));
+  const get = (src: string) => fetch(new URL(`/api/reviews/${deck.id}/file?src=${encodeURIComponent(src)}`, running.url));
   assert.equal(await (await get("in.png")).text(), "inside");
   assert.equal((await get("secret.png")).status, 404);
   assert.equal((await get("../../etc/passwd")).status, 404);
@@ -94,4 +94,62 @@ test("one command makes a review with a working link, and --wait returns when th
     // Before the project folder goes, or the board would be left running.
     await hive("board", "--stop");
   }
+});
+
+test("a single choice counts once, persists across reopening and preserves comments when switched", t => {
+  const { store, reviews } = setUp(t);
+  const { deck } = reviews.create({ title: "Layout", choice: "single", items: ["A", "B", "C"].map(title => ({ title })) }, store.root, CLAUDE);
+  const progress = (count: number) => {
+    const summary = reviews.list().reviews[0]!;
+    assert.deepEqual([summary.answered, summary.total], [count, 1]);
+    assert.match(renderAnswers(reviews.get(deck.id)), new RegExp(`Answered: ${count} of 1`));
+  };
+  progress(0);
+  reviews.answer(deck.id, { items: { b: { verdict: "pick" } }, finished: true });
+  progress(1);
+  assert.deepEqual(Object.keys(reviews.get(deck.id).answers.items), ["b"]);
+  reviews.answer(deck.id, { finished: false, items: { b: { comment: "Clear" } } });
+  assert.equal(reviews.get(deck.id).answers.items.b?.verdict, "pick");
+  reviews.answer(deck.id, { items: { c: { verdict: "pick" } } });
+  progress(1);
+  assert.deepEqual(reviews.get(deck.id).answers.items.b, { stars: 0, comment: "Clear", verdict: "" });
+  assert.match(renderAnswers(reviews.get(deck.id)), /C \(c\): PICK/);
+  assert.throws(() => reviews.answer(deck.id, { items: { a: { verdict: "pick" }, b: { verdict: "pick" } } }), /only one/);
+  reviews.answer(deck.id, { items: { c: { verdict: "" } } });
+  progress(0);
+});
+
+test("independent items still count separately alongside single-choice sections", t => {
+  const { store, reviews } = setUp(t);
+  const { deck } = reviews.create({ title: "Mixed", sections: [
+    { choice: "single", items: [{ title: "A" }, { title: "B" }] },
+    { items: [{ title: "C" }, { title: "D" }] },
+  ] }, store.root, HUMAN);
+  reviews.answer(deck.id, { items: { a: { comment: "Maybe" }, c: { stars: 3 }, d: { verdict: "pick" } } });
+  assert.match(renderAnswers(reviews.get(deck.id)), /Answered: 2 of 3/);
+  reviews.answer(deck.id, { items: { b: { verdict: "pick" } } });
+  assert.match(renderAnswers(reviews.get(deck.id)), /Answered: 3 of 3/);
+  assert.equal(reviews.list().reviews[0]!.answered, 3);
+});
+
+test("clips are copied with the deck and can be fetched in parts", async (t) => {
+  const { store, outside, reviews } = setUp(t);
+  fs.writeFileSync(path.join(outside, "ping.mp3"), "0123456789");
+  const { deck } = reviews.create({ title: "Sound", items: [{ title: "Ping", media: [{ src: "ping.mp3", label: "Soft" }] }] }, outside, CLAUDE);
+  const clip = deck.sections[0]!.items[0]!.media[0]!;
+  assert.deepEqual(clip, { src: `hive/reviews/${deck.id}/media/ping.mp3`, label: "Soft" });
+  assert.throws(() => reviews.create({ title: "X", items: [{ title: "A", media: ["out.png"] }] }, outside, CLAUDE), /ending in \.mp3/);
+
+  const running = await serve(store, 0);
+  t.after(() => running.close());
+  const get = async (range?: string) => {
+    const response = await fetch(new URL(`/api/reviews/${deck.id}/file?src=${encodeURIComponent(clip.src)}`, running.url), { headers: range ? { range } : {} });
+    return [response.status, response.headers.get("content-range"), await response.text()];
+  };
+  assert.deepEqual(await get(), [200, null, "0123456789"]);
+  assert.deepEqual(await get("bytes=2-4"), [206, "bytes 2-4/10", "234"]);
+  assert.deepEqual(await get("bytes=7-"), [206, "bytes 7-9/10", "789"]);
+  assert.deepEqual(await get("bytes=-2"), [206, "bytes 8-9/10", "89"]);
+  assert.deepEqual(await get("bytes=5-99"), [206, "bytes 5-9/10", "56789"]);
+  assert.deepEqual(await get("bytes=10-"), [416, "bytes */10", ""]);
 });

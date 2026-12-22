@@ -8,12 +8,17 @@ import { parse, stringify } from "yaml";
 import { HUMAN, type Actor } from "./actor.ts";
 import { HiveError, slug, type Problem, type Store } from "./store.ts";
 import {
-  VERDICTS, type Answer, type Answers, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary,
+  isAnswered, reviewProgress, VERDICTS, type Answer, type Answers, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary,
 } from "./types.ts";
 
 export const IMAGE_TYPES: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
   ".gif": "image/gif", ".avif": "image/avif", ".svg": "image/svg+xml",
+};
+/** What browsers can play. */
+export const MEDIA_TYPES: Record<string, string> = {
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+  ".mp4": "video/mp4", ".webm": "video/webm",
 };
 const DOC_TYPES = [".md", ".txt"];
 
@@ -41,11 +46,10 @@ export class Reviews {
     for (const id of this.ids()) {
       try {
         const { deck, answers } = this.get(id);
-        const items = deck.sections.flatMap((section) => section.items);
+        const { answered, total } = reviewProgress(deck.sections, answers);
         reviews.push({
           id, title: deck.title, ticket: deck.ticket, author: deck.author, created: deck.created,
-          finished: answers.finished, total: items.length,
-          answered: items.filter((item) => isAnswered(answers.items[item.id])).length,
+          finished: answers.finished, total, answered,
         });
       } catch (error) {
         problems.push({ file: `hive/reviews/${id}`, message: (error as Error).message });
@@ -81,6 +85,7 @@ export class Reviews {
       const place = (src: string, allowed: string[]) => this.place(src, base, folder, allowed, copies);
       for (const item of deck.sections.flatMap((section) => section.items)) {
         for (const picture of [...item.images, ...item.compare]) picture.src = place(picture.src, Object.keys(IMAGE_TYPES));
+        for (const clip of item.media) clip.src = place(clip.src, Object.keys(MEDIA_TYPES));
         if (item.doc) item.doc = place(item.doc, DOC_TYPES);
       }
 
@@ -106,6 +111,19 @@ export class Reviews {
         const next = checkAnswer({ ...(answers.items[id] ?? EMPTY), ...change });
         if (isAnswered(next)) answers.items[id] = next;
         else delete answers.items[id];
+      }
+      // Also enforce exclusivity for direct API writes and edits from another tab.
+      for (const section of deck.sections) {
+        if (section.choice !== "single") continue;
+        const picks = section.items.filter(item => patch.items?.[item.id]?.verdict === "pick");
+        if (picks.length > 1) throw new HiveError("pick only one option");
+        for (const { id } of section.items) {
+          const answer = answers.items[id];
+          if (picks.length && id !== picks[0]!.id && answer?.verdict === "pick") {
+            answer.verdict = "";
+            if (!isAnswered(answer)) delete answers.items[id];
+          }
+        }
       }
       if (patch.notes !== undefined) answers.notes = String(patch.notes);
       const finishing = patch.finished === true && !answers.finished;
@@ -133,12 +151,12 @@ export class Reviews {
     return docs;
   }
 
-  /** Only pictures the deck names can be fetched, whatever path is asked for. */
-  picture(ref: string, src: string): string {
+  /** Only pictures and clips the deck names can be fetched, whatever path is asked for. */
+  file(ref: string, src: string): string {
     const named = this.get(ref).deck.sections.some((section) =>
-      section.items.some((item) => [...item.images, ...item.compare].some((picture) => picture.src === src)));
+      section.items.some((item) => [...item.images, ...item.compare, ...item.media].some((picture) => picture.src === src)));
     if (!named) throw new HiveError("Not found", 404);
-    return this.locate(src, Object.keys(IMAGE_TYPES));
+    return this.locate(src, Object.keys({ ...IMAGE_TYPES, ...MEDIA_TYPES }));
   }
 
   private ids(): string[] {
@@ -196,12 +214,15 @@ export class Reviews {
     const title = str(raw.title);
     if (!title) throw new HiveError("a deck needs a title");
     const used = new Set<string>();
-    const sections = raw.sections === undefined ? [{ items: raw.items }] : asList(raw.sections, "sections");
+    const sections = raw.sections === undefined ? [{ items: raw.items, choice: raw.choice }] : asList(raw.sections, "sections");
     const deck: Deck = {
       id: "", title, intro: str(raw.intro), ticket: str(raw.ticket), author: str(raw.author), created: str(raw.created),
       sections: sections.map((value) => {
         const section = asObject(value, "a section");
+        if (section.choice !== undefined && section.choice !== "single") throw new HiveError("expected choice: single");
+        if (section.choice && !asList(section.items, "options").length) throw new HiveError("a choice needs options");
         return {
+          ...(section.choice ? { choice: "single" as const } : {}),
           title: str(section.title),
           intro: str(section.intro),
           items: asList(section.items, `items in ${str(section.title) || "the deck"}`).map((item) => toItem(item, used)),
@@ -215,19 +236,14 @@ export class Reviews {
 
 const EMPTY: Answer = { stars: 0, verdict: "", comment: "" };
 
-export function isAnswered(answer: Answer | undefined): boolean {
-  return !!answer && (answer.stars > 0 || answer.verdict !== "" || answer.comment.trim() !== "");
-}
-
 /** What an agent reads. */
 export function renderAnswers({ deck, answers }: Review): string {
-  const items = deck.sections.flatMap((section) => section.items);
-  const answered = items.filter((item) => isAnswered(answers.items[item.id]));
+  const { answered, total } = reviewProgress(deck.sections, answers);
   const lines = [
     `# ${deck.title}`, "",
     `Review: ${deck.id}${deck.ticket ? ` for ${deck.ticket}` : ""}`,
     answers.finished ? `Finished by the user at ${answers.finished}` : "Not finished: the user may still change these answers",
-    `Answered: ${answered.length} of ${items.length}`,
+    `Answered: ${answered} of ${total}`,
   ];
   if (answers.notes.trim()) lines.push("", "## Overall notes", "", answers.notes.trim());
   for (const section of deck.sections) {
@@ -235,7 +251,7 @@ export function renderAnswers({ deck, answers }: Review): string {
     for (const item of section.items) {
       const answer = answers.items[item.id];
       const parts = answer ? [answer.verdict.toUpperCase(), answer.stars ? `${answer.stars}/5 stars` : ""].filter(Boolean) : [];
-      lines.push("", `- ${item.title} (${item.id}): ${parts.join(", ") || (isAnswered(answer) ? "commented" : "no answer")}`);
+      lines.push("", `- ${item.title} (${item.id}): ${parts.join(", ") || (isAnswered(answer) ? "commented" : section.choice ? "not selected" : "no answer")}`);
       if (answer?.comment.trim()) lines.push(...answer.comment.trim().split("\n").map((line) => `  > ${line}`));
     }
   }
@@ -258,11 +274,12 @@ function toItem(value: unknown, used: Set<string>): ReviewItem {
   const pictures = (field: unknown, name: string): Picture[] =>
     (field === undefined || field === null ? [] : asList(field, `${name} of "${title}"`)).map((entry) => {
       if (typeof entry === "string") return { src: entry, label: "" };
-      const picture = asObject(entry, `a picture of "${title}"`);
-      if (!str(picture.src)) throw new HiveError(`a picture of "${title}" has no src`);
+      const picture = asObject(entry, `an entry in ${name} of "${title}"`);
+      if (!str(picture.src)) throw new HiveError(`an entry in ${name} of "${title}" has no src`);
       return { src: str(picture.src), label: str(picture.label) };
     });
   const images = [...(raw.image ? pictures([raw.image], "image") : []), ...pictures(raw.images, "images")];
+  const media = pictures(raw.media, "media");
   const compare = pictures(raw.compare, "compare");
   if (compare.length !== 0 && compare.length !== 2) throw new HiveError(`compare of "${title}" needs exactly two pictures`);
 
@@ -270,7 +287,7 @@ function toItem(value: unknown, used: Set<string>): ReviewItem {
   let id = stem;
   for (let n = 2; used.has(id); n++) id = `${stem}-${n}`;
   used.add(id);
-  return { id, title, text: str(raw.text), images, compare, doc: str(raw.doc) };
+  return { id, title, text: str(raw.text), images, media, compare, doc: str(raw.doc) };
 }
 
 function checkAnswer(answer: Answer): Answer {

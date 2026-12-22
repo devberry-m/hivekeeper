@@ -1,11 +1,13 @@
 /**
- * Plan limits for Claude Code and Antigravity, kept per user rather than per project. Each tool is asked
- * through its own usage command, which spends nothing from the plan. No credentials are read.
+ * Plan limits for Claude Code, Codex and Antigravity, kept per user rather than per project. Each tool is asked
+ * through its own CLI, which spends nothing from the plan. No credentials are read.
  */
 import { execFile } from "node:child_process";
+import { createInterface } from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { cleanEnv } from "./agents.ts";
 import type { Plan, Usage, UsageWindow } from "./types.ts";
 
 const STALE = 5 * 60_000;
@@ -18,9 +20,18 @@ interface Source {
   command: string;
   args: string[];
   parse: (stdout: string) => Reading | null;
+  rpc?: boolean;
 }
 
 const SOURCES: Source[] = [
+  {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    args: ["app-server"],
+    rpc: true,
+    parse: parseCodex,
+  },
   {
     id: "claude",
     name: "Claude",
@@ -55,10 +66,8 @@ export async function refreshUsage(force = false): Promise<void> {
 
 function ask(source: Source): Promise<void> {
   fs.mkdirSync(cacheDir(), { recursive: true });
-  // An agent may be the one asking. Without these the new process would think it belongs to that session.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^CLAUDE_?CODE(?!_USE|_OAUTH)/.test(key)));
   return new Promise((resolve) => {
-    const child = execFile(source.command, source.args, { cwd: cacheDir(), env, timeout: 30_000, maxBuffer: 8 << 20 }, (error, stdout) => {
+    const child = execFile(source.command, source.args, { cwd: cacheDir(), env: cleanEnv(), timeout: 30_000, maxBuffer: 8 << 20 }, (error, stdout) => {
       const plans = error ? null : source.parse(stdout);
       const missing = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
       attempts.set(source.id, { at: Date.now(), outcome: plans ? "ok" : missing ? "missing" : "failed" });
@@ -66,8 +75,65 @@ function ask(source: Source): Promise<void> {
       if (plans) save(source, plans);
       resolve();
     });
-    child.stdin?.end();
+    if (!source.rpc) {
+      child.stdin?.end();
+      return;
+    }
+
+    // Codex speaks newline-delimited JSON-RPC. Keep stdin open until the reply arrives.
+    const input = child.stdin!;
+    input.on("error", () => child.kill());
+    const lines = createInterface({ input: child.stdout! });
+    lines.on("line", (line) => {
+      let reply;
+      try {
+        reply = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (reply?.id === 1 && reply.result) {
+        input.write('{"method":"initialized"}\n');
+        input.write('{"id":2,"method":"account/rateLimits/read"}\n');
+      } else if (reply?.id === 1 || reply?.id === 2) {
+        input.end();
+      }
+    });
+    input.write('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"hivekeeper","version":"1"}}}\n');
   });
+}
+
+export function parseCodex(stdout: string): Reading | null {
+  interface Window { usedPercent: number; windowDurationMins?: number; resetsAt?: number }
+  interface Bucket { limitId?: string; limitName?: string; primary?: Window; secondary?: Window }
+  for (const line of stdout.split("\n")) {
+    try {
+      const reply = JSON.parse(line);
+      if (reply?.id !== 2 || !reply.result) continue;
+      const { rateLimits, rateLimitsByLimitId } = reply.result;
+      // The legacy single bucket usually duplicates the main entry in the map.
+      const buckets: Record<string, Bucket> = { ...rateLimitsByLimitId };
+      if (rateLimits) buckets[rateLimits.limitId || "codex"] ??= rateLimits;
+      const plans: Reading = [];
+      for (const [id, bucket] of Object.entries(buckets)) {
+        const windows: UsageWindow[] = [];
+        for (const limit of [bucket?.primary, bucket?.secondary]) {
+          if (!limit || !Number.isFinite(limit.usedPercent)) continue;
+          const mins = limit.windowDurationMins;
+          const name = mins === 300 ? "5-hour" : mins === 10080 ? "Weekly" :
+            mins ? `${mins} min` : limit === bucket.primary ? "Primary" : "Secondary";
+          windows.push({
+            name, used: limit.usedPercent,
+            resets: typeof limit.resetsAt === "number" ? iso(limit.resetsAt * 1000) : "",
+          });
+        }
+        if (windows.length) plans.push({ name: id === "codex" ? "Codex" : `Codex: ${bucket.limitName || id}`, windows });
+      }
+      return plans.length ? plans : null;
+    } catch {
+      // Ignore unrelated output.
+    }
+  }
+  return null;
 }
 
 export function parseClaude(stdout: string): Reading | null {
