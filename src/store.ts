@@ -61,11 +61,22 @@ export class HiveError extends Error {
 const ACTIVE: State[] = ["doing", "review"];
 const CLOSED: State[] = ["done", "dropped"];
 
+export const isProject = (folder: string) => fs.existsSync(path.join(folder, "hive", "config.yml"));
+
 export function findRoot(from: string): string | null {
-  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, "hive", "config.yml"))) return dir;
+  const start = path.resolve(from);
+  for (let dir = start, child = ""; ; child = path.basename(dir), dir = path.dirname(dir)) {
+    if (isProject(dir)) return dir;
+    // A project with a public side keeps its tickets in dev/, and is also found from the folder above it and from release/.
+    if ((dir === start || child === "release") && isProject(path.join(dir, "dev"))) return path.join(dir, "dev");
     if (dir === path.dirname(dir)) return null;
   }
+}
+
+/** What to call a project that wasn't given a name. */
+export function nameOf(root: string): string {
+  const name = path.basename(root);
+  return (name === "dev" && path.basename(path.dirname(root))) || name;
 }
 
 export class Store {
@@ -84,7 +95,7 @@ export class Store {
       throw new HiveError(`hive/config.yml: prefix "${prefix}" must be letters and digits, starting with a letter`);
     }
     this.config = {
-      name: String(raw.name ?? path.basename(root)),
+      name: String(raw.name ?? nameOf(root)),
       prefix: prefix.toUpperCase(),
       git: raw.git === "agents" ? "agents" : "off",
     };

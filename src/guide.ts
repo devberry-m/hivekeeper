@@ -31,7 +31,24 @@ const GIT = {
   off: `Git is switched off for agents in this project. Don't commit, merge or push unless the user asks.`,
 };
 
-export function guide(config: Config): string {
+const PUBLIC = `
+
+## Private and public sides
+This repository is private. The public one is made from its last commit by \`hive publish\`, and only gets what
+\`hive/publish/config.yml\` lists.
+- Never edit the public side, usually \`../release\`. Change it here, commit, then run \`hive publish\` again.
+- Comments, docs and messages in listed files become public word for word. Write them for a stranger: what it does,
+  how to use it, and which limits of the code or its surroundings explain it. Leave out who asked for it, what was
+  discussed, tried or turned down, and how it was decided. All of that belongs in the ticket.
+  Not "the user wanted fewer prompts, so we cache this" but "Cached, because each lookup asks for permission".
+- If the public needs a different text, such as its own README, put that version in \`hive/publish/files/\`.
+- After \`hive publish\`, read every change there with that in mind, pictures too, and reword here what doesn't fit. Then run
+  \`hive publish read\`. Pushes are blocked without it.
+- Committing and pushing there publishes, so wait until the user asks. The message says what changed, by the same
+  rule, without ticket numbers or session links.
+- A change that arrived there another way, such as a pull request, comes back with \`git format-patch\` and \`git am\`.`;
+
+export function guide(config: Config, hasPublicSide = false): string {
   return `# Working with Hivekeeper tickets
 
 Project: ${config.name}. Add \`--as <tool>/<model>\` to commands that change something, or set HIVE_ACTOR.
@@ -97,6 +114,6 @@ and if little is left, write the handoff first.
 - Longer text can come from stdin: \`hive new "Title" --what - <<'EOF'\`. \`handoff\` takes \`-\` too.
 
 ## Git
-${GIT[config.git]}
+${GIT[config.git]}${hasPublicSide ? PUBLIC : ""}
 `;
 }

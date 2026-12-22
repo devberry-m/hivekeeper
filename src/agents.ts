@@ -12,7 +12,7 @@ interface Tool extends AgentTool {
   args: string[];
 }
 
-const TOOLS: Tool[] = [
+export const TOOLS: Tool[] = [
   { id: "claude-code", name: "Claude Code", command: "claude", args: [] },
   { id: "codex", name: "Codex", command: "codex", args: [] },
   { id: "antigravity", name: "Antigravity", command: "agy", args: ["--prompt-interactive"] },
@@ -75,7 +75,7 @@ function open([command, ...args]: string[], cwd: string): Promise<void> {
   });
 }
 
-function which(command: string): string | undefined {
+export function which(command: string): string | undefined {
   return (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, command)).find((file) => {
     try {
       fs.accessSync(file, fs.constants.X_OK);

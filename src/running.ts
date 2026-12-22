@@ -12,10 +12,34 @@ interface Board {
 
 const recordFile = () => path.join(stateDir(), "board.json");
 
-export function record(url: string): void {
+/**
+ * Makes this process the user's board, or returns the one that got there first. Several can start at the same
+ * moment, one for each new chat.
+ */
+export async function record(url: string): Promise<Board | null> {
   fs.mkdirSync(stateDir(), { recursive: true });
-  fs.writeFileSync(recordFile(), JSON.stringify({ url, pid: process.pid } satisfies Board));
+  const temporary = `${recordFile()}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify({ url, pid: process.pid } satisfies Board));
+  try {
+    for (;;) {
+      try {
+        // Unlike a rename, this fails when there is a record already.
+        fs.linkSync(temporary, recordFile());
+        return null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const other = await find();
+      if (other) return other;
+      fs.rmSync(recordFile(), { force: true }); // Left behind by a board that didn't get to clean up.
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
+
+/** Two boards can still clear the same old record at once. The one that isn't on record then has to go. */
+export const isRecorded = async () => ((await find())?.pid ?? process.pid) === process.pid;
 
 export function forget(): void {
   try {

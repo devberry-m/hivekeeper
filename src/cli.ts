@@ -5,11 +5,14 @@ import path from "node:path";
 import { parseArgs, styleText } from "node:util";
 import { parse } from "yaml";
 import { detectActor } from "./actor.ts";
+import { which } from "./agents.ts";
+import { answer, hosts, leaveAlone, turn } from "./hello.ts";
 import { guide } from "./guide.ts";
-import { init } from "./init.ts";
+import { init, initNamed, initPublic } from "./init.ts";
+import { checkPush, devOf, markRead, prepare, publishes } from "./publish.ts";
 import { Reviews, renderAnswers } from "./reviews.ts";
 import { listProjects, notice, remember } from "./projects.ts";
-import { ensure, find, forget, pageOf, record } from "./running.ts";
+import { ensure, find, forget, isRecorded, pageOf, record } from "./running.ts";
 import { serve } from "./server.ts";
 import {
   HiveError, Store, byPriority, findRoot, openDependencies, type Change, type Fields,
@@ -21,6 +24,8 @@ const HELP = `hive: shared tickets for people and coding agents
 
   hive                          What is in progress, in review and ready
   hive init                     Set up this folder  [--name, --prefix, --git agents|off]
+  hive init <name>              Start a project in a new folder, with a private dev/ and later a public release/
+  hive init --public            The same split for this folder  [--never: don't offer to set it up again]
   hive board                    Open the live board, for all your projects  [--port 4680, --no-open, --stop]
   hive projects                 Your projects, and what waits for you in each
   hive guide                    The workflow, written for agents
@@ -47,6 +52,13 @@ const HELP = `hive: shared tickets for people and coding agents
 
   hive usage                    Claude, Codex and Antigravity plan limits  [--refresh]
 
+  hive publish                  Fill the public side from the last commit. Never commits or pushes  [--adopt]
+  hive publish read             Say that the text it prepared has been read and suits the public  [commit]
+  hive publish check            Look for private details in what a push there would send
+
+  hive hello on                 Have agents start each new chat with a link to the board, or an offer to
+                                set the folder up  [off]
+
   hive doctor                   Look for unreadable files, repeated ids and missing dependencies
 
   Everywhere: --as <tool>/<model>, --json.  Text can be "-" to read stdin.`;
@@ -58,14 +70,14 @@ function readArgs() {
     return parseArgs({
       allowPositionals: true,
       options: {
-        all: { type: "boolean" }, ac: { type: "string", multiple: true }, as: { type: "string" },
+        adopt: { type: "boolean" }, all: { type: "boolean" }, ac: { type: "string", multiple: true }, as: { type: "string" },
         claim: { type: "boolean" }, dep: { type: "string", multiple: true },
         description: { type: "string", short: "d" }, git: { type: "string" },
         doc: { type: "string", multiple: true }, image: { type: "string", multiple: true }, media: { type: "string", multiple: true },
-        help: { type: "boolean", short: "h" }, json: { type: "boolean" },
+        help: { type: "boolean", short: "h" }, hook: { type: "string" }, json: { type: "boolean" },
         message: { type: "string", short: "m" }, milestone: { type: "string" }, name: { type: "string" },
-        "no-open": { type: "boolean" }, port: { type: "string" }, prefix: { type: "string" },
-        priority: { type: "string", short: "p" }, refresh: { type: "boolean" }, state: { type: "string" }, stop: { type: "boolean" },
+        never: { type: "boolean" }, "no-open": { type: "boolean" }, port: { type: "string" }, prefix: { type: "string" },
+        priority: { type: "string", short: "p" }, public: { type: "boolean" }, refresh: { type: "boolean" }, state: { type: "string" }, stop: { type: "boolean" },
         tag: { type: "string", short: "t", multiple: true }, take: { type: "boolean" },
         ticket: { type: "string" }, title: { type: "string" }, wait: { type: "boolean" }, undo: { type: "boolean" }, version: { type: "boolean", short: "v" },
         what: { type: "string" },
@@ -89,11 +101,12 @@ async function run(): Promise<void> {
   if (opts.version) {
     return print(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   }
-  if (command === "init") return runInit();
+  if (command === "init") return runInit(args);
+  if (command === "hello") return runHello(args);
   if (command === "usage") return runUsage();
   if (command === "projects") return showProjects();
 
-  const root = findRoot(process.cwd());
+  const root = findRoot(process.cwd()) ?? devOf(process.cwd());
   if (!root) throw new HiveError("no Hivekeeper project here. Run: hive init");
   const store = new Store(root);
   notice(root);
@@ -104,7 +117,9 @@ async function run(): Promise<void> {
     case "status":
       return showStatus(store);
     case "guide":
-      return print(guide(store.config));
+      return print(guide(store.config, publishes(root)));
+    case "publish":
+      return runPublish(root, args);
     case "board":
       return runBoard(store);
     case "new":
@@ -188,16 +203,82 @@ async function run(): Promise<void> {
   }
 }
 
-function runInit(): void {
+async function runInit(args: string[]): Promise<void> {
   if (opts.git !== undefined && opts.git !== "agents" && opts.git !== "off") {
     throw new HiveError("--git must be agents or off");
   }
   if (opts.prefix !== undefined && !/^[A-Za-z][A-Za-z0-9]*$/.test(opts.prefix)) {
     throw new HiveError("--prefix must be letters and digits, starting with a letter");
   }
-  const written = init(process.cwd(), { name: opts.name, prefix: opts.prefix, git: opts.git });
-  print(written.length ? `Wrote ${written.join(", ")}` : "Already up to date");
-  print('Next: hive new "Your first ticket", then hive board');
+  const cwd = process.cwd();
+  // Above dev/, the project is already there.
+  const here = !args.length && !opts.public && findRoot(cwd) === path.join(cwd, "dev") ? path.join(cwd, "dev") : cwd;
+  if (opts.never) return print(`Agents won't offer to set up ${leaveAlone(here)} again. To set it up after all: hive init`);
+
+  const options = { name: opts.name, prefix: opts.prefix, git: opts.git } as const;
+  if (args.length > 1) throw new HiveError("give the new project one name, in quotes if it has spaces");
+  const { root, written, ticket } = args[0]
+    ? initNamed(path.resolve(args[0]), options, detectActor(opts.as))
+    : opts.public
+      ? initPublic(here, options, detectActor(opts.as))
+      : { root: here, written: init(here, options), ticket: undefined };
+  print(written.length ? `Wrote ${written.join(", ")}${root === cwd ? "" : ` in ${root}`}` : "Already up to date");
+  if (ticket) print(`This folder already has files, so nothing was moved. ${ticket.id} covers splitting it into dev/ and release/`);
+  else if (publishes(root)) print(`All work happens in ${root}. List what is public in hive/publish/config.yml there, then hive publish makes the public side`);
+  print('Next: hive new "Your first ticket"');
+  try {
+    print(`Board: ${pageOf(await ensure(root), root)}`);
+  } catch {
+    print("Board: hive board");
+  }
+}
+
+async function runHello(args: string[]): Promise<void> {
+  if (opts.hook !== undefined) return print(await answer(opts.hook, fs.readFileSync(0, "utf8")));
+  if (args[0] === "on" || args[0] === "off") {
+    const { changed, after } = turn(args[0] === "on", self());
+    print(changed.length ? `Changed ${changed.join("\n        ")}` : "Nothing to change");
+    for (const step of after) print(styleText("yellow", step));
+    return;
+  }
+  if (args.length) throw new HiveError("say hive hello on, or hive hello off");
+  for (const { name, on, installed } of hosts()) print(`${name.padEnd(12)} ${on ? "on" : installed ? "off" : "not installed"}`);
+}
+
+function runPublish(root: string, args: string[]): void {
+  if (args[0] === "check") {
+    // Git gives its push hook the remote's name and address, and the branches and tags on stdin.
+    const problems = args.length > 2 ? checkPush(root, args[1], fs.readFileSync(0, "utf8")) : checkPush(root);
+    if (problems.length) throw new HiveError(`don't push this yet:\n  ${problems.join("\n  ")}`);
+    return print("Nothing private found in what would be pushed");
+  }
+  if (args[0] === "read") {
+    return print(`Noted: the text of these ${markRead(root, args[1])} files has been read and suits the public. A change to any of them needs a new look`);
+  }
+  if (args.length) throw new HiveError(`unknown command "publish ${args[0]}". See: hive help`);
+  const done = prepare(root, { adopt: opts.adopt, hive: self() });
+  if (opts.json) return json(done);
+  const where = path.relative(process.cwd(), done.target) || ".";
+  print(`${done.files} files are in ${where}${done.checked ? ", and pass their check there" : ""}. ${done.changes ? `${done.changes} changed since its last commit` : "Nothing new to commit"}`);
+  if (done.unlisted.length) print(`In no list, so they stay private: ${done.unlisted.join(", ")}`);
+  for (const note of done.notes) print(styleText("yellow", `note: ${note}`));
+  if (done.changes && !done.read) {
+    if (done.wording.length) {
+      print(`${styleText("yellow", "These new lines sound like a discussion, or name a ticket:")}\n  ${done.wording.slice(0, 30).join("\n  ")}`);
+      if (done.wording.length > 30) print(`  and ${done.wording.length - 30} more`);
+    }
+    print(`Next: read every change there, comments and docs above all, and look at new pictures. They may say what something does, how to use it and what
+limits it, but not who asked for it, what was discussed or how it was decided. Reword that on the private side,
+commit, and run hive publish again. When it all reads well: hive publish read`);
+  }
+  if (done.changes) print("Committing and pushing the changes publishes them, so that waits for the user");
+}
+
+/** How to run this command again later, by paths that survive an update of Node. */
+function self(): string[] {
+  const command = which("hive");
+  const same = command && fs.realpathSync(command) === fs.realpathSync(process.argv[1]!);
+  return [which("node") ?? process.execPath, same ? command : path.resolve(process.argv[1]!)];
 }
 
 async function runUsage(): Promise<void> {
@@ -248,15 +329,20 @@ async function runBoard(store: Store): Promise<void> {
     return print(running ? "Stopped the board" : "The board isn't running");
   }
   remember(store.root);
-  if (running) {
-    const page = pageOf(running, store.root);
+  const join = (board: { url: string }) => {
+    const page = pageOf(board, store.root);
     print(`The board is already running: ${page}`);
     if (!opts["no-open"]) openBrowser(page);
-    return;
-  }
+  };
+  if (running) return join(running);
   const board = await serve(store, port);
+  const first = await record(board.url);
+  if (first) {
+    await board.close();
+    return join(first);
+  }
   const url = pageOf(board, store.root);
-  record(board.url);
+  setTimeout(async () => { if (!(await isRecorded())) process.exit(0); }, 2000).unref();
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.once(signal, () => {
       forget();

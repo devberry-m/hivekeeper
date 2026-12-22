@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Reviews } from "./reviews.ts";
-import { HiveError, Store } from "./store.ts";
+import { HiveError, Store, isProject, nameOf } from "./store.ts";
 import type { Project } from "./types.ts";
 
 export const stateDir = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "hivekeeper");
@@ -13,7 +13,7 @@ const projectsDir = () => path.join(stateDir(), "projects");
 
 /** Readable in an address, and different for two folders with the same name. */
 export function keyOf(root: string): string {
-  const name = path.basename(root).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
+  const name = nameOf(root).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
   return `${name}-${createHash("sha256").update(root).digest("hex").slice(0, 6)}`;
 }
 
@@ -53,7 +53,7 @@ export function listProjects(): Project[] {
 function rootOf(key: string): string | null {
   try {
     const root = fs.readFileSync(path.join(projectsDir(), path.basename(key)), "utf8");
-    return keyOf(root) === key && fs.existsSync(path.join(root, "hive", "config.yml")) ? root : null;
+    return keyOf(root) === key && isProject(root) ? root : null;
   } catch {
     return null;
   }
@@ -70,6 +70,6 @@ function summary(key: string, root: string): Project {
     return { ...base, name: store.config.name, waiting: count("review") + open, doing: count("doing"), ready: count("ready"), problem: "" };
   } catch (error) {
     // One broken project mustn't hide the others.
-    return { ...base, name: path.basename(root), waiting: 0, doing: 0, ready: 0, problem: (error as Error).message };
+    return { ...base, name: nameOf(root), waiting: 0, doing: 0, ready: 0, problem: (error as Error).message };
   }
 }

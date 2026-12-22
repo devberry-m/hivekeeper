@@ -45,6 +45,11 @@ hive board
 `hive init` adds a few lines to `AGENTS.md`, and makes `CLAUDE.md` import it. Now ask your agent to pick up the
 next ticket. `hive help` lists every command, and `hive guide` prints the workflow agents follow.
 
+`hive hello on` lets Claude Code, Codex and Antigravity know about Hivekeeper whenever a new chat starts. In a project
+that uses it, the agent's first reply has a link to the board. Anywhere else, the agent first asks whether to set the
+folder up. It adds one hook to each tool's own settings, and `hive hello off` takes it out. Codex asks you to approve
+the hook once, under `/hooks`.
+
 One board shows all your projects. A project joins the list the first time you use `hive` in it, and the board
 tells you when another one is waiting for you.
 
@@ -62,6 +67,45 @@ the link. Answers save as you go, and the agent can wait for you to finish.
 
 ![A review page with three calendar layouts and one of them selected](docs/review.png)
 
+## Projects with a public side
+
+Tickets, notes and half-finished ideas don't belong in a public repository. `hive init <name>` starts a project with
+two sides, and `hive init --public` does the same for an empty folder you are in:
+
+```
+<name>/
+  dev/       private repository: code, tickets, notes. All work happens here
+  release/   public repository: made from dev/, one commit per release
+```
+
+List what is public in `dev/hive/publish/config.yml`. `hive publish` then fills `release/` from the last commit in `dev/`,
+and leaves committing and pushing to you.
+
+- **Files are private until you list them.** Anything in no list is named each time, and `hive/` can't be listed.
+- **It stops at private details:** email addresses, home folder paths, private network addresses, keys, and words you
+  choose. It knows the shape of these, not their meaning, so read the changes before you commit them.
+- **Discussions stay private.** Comments and docs should explain what something does and how to use it, not who asked
+  for it or how it was decided. `hive publish` points out wording that suggests otherwise, and a push is blocked until
+  someone has read the changes and run `hive publish read`.
+- **It never undoes someone's work.** Edits and commits made directly in `release/` stop it until they are in `dev/` too.
+- **Pushes are checked.** A hook in `release/` blocks ticket numbers, real email addresses and private details in
+  commits and tags, and files that `hive publish` didn't prepare.
+
+If a folder already has files in it, `hive init --public` leaves them where they are and makes a ticket for the move.
+
+## Together with Interlocutor
+
+Hivekeeper is designed to work in tandem with [Interlocutor](https://github.com/devberry-m/interlocutor), which gives
+all your agents one shared knowledge base. This is optional, and each works fully without the other.
+
+- **Hivekeeper holds the work:** what needs doing, who is on it and where it stands, kept in each project.
+- **Interlocutor holds what was learned:** how your machines are set up, fixes worth remembering and how options
+  compared, kept in one place for every project.
+
+There is nothing to connect. Set up both, and an agent can pick up a ticket here and look up what is already known
+there. Interlocutor tells agents not to record what a ticket already says, so the two don't repeat each other. Both keep
+plain Markdown in the same open format.
+
 ## How it works
 
 ```
@@ -70,6 +114,7 @@ hive/
   tickets/orc-001-….md       one ticket each: frontmatter, criteria, handoff, log
   reviews/2026-…/deck.yml    what the agent asked
                  answers.yml what you said
+  publish/config.yml         what the public side gets, if there is one
 ```
 
 - **Rules warn and never block.** Any ticket can move to any state. Unfinished criteria or open dependencies are

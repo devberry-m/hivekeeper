@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { guide } from "../src/guide.ts";
-import { init } from "../src/init.ts";
-import { project } from "./helpers.ts";
+import { init, initNamed, initPublic } from "../src/init.ts";
+import { Store } from "../src/store.ts";
+import { HUMAN, project } from "./helpers.ts";
+
+function folder(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hive-init-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 test("init can run again without changing anything", (t) => {
   assert.deepEqual(init(project(t).root, {}), []);
@@ -29,4 +38,50 @@ test("init leaves a CLAUDE.md symlink to AGENTS.md alone", (t) => {
 test("the guide follows the git setting", () => {
   assert.match(guide({ name: "Demo", prefix: "HK", git: "agents" }), /merge the branch and push/);
   assert.match(guide({ name: "Demo", prefix: "HK", git: "off" }), /Don't commit, merge or push/);
+  assert.doesNotMatch(guide({ name: "Demo", prefix: "HK", git: "off" }), /public side/);
+  assert.match(guide({ name: "Demo", prefix: "HK", git: "off" }, true), /Never edit the public side/);
+});
+
+test("a new project gets a private dev/ in git, named after the project", (t) => {
+  const dir = path.join(folder(t), "orchard");
+  const { root } = initNamed(dir, {}, HUMAN);
+  assert.equal(root, path.join(dir, "dev"));
+  assert.deepEqual(new Store(root).config, { name: "orchard", prefix: "ORCH", git: "off" });
+  assert.ok(fs.existsSync(path.join(root, ".git")));
+  assert.ok(fs.existsSync(path.join(root, "hive/publish/config.yml")));
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["AGENTS.md", "CLAUDE.md", "dev"]);
+  assert.deepEqual(initNamed(dir, {}, HUMAN).written, []);
+  // Plain init in a folder called dev uses the project's name as well.
+  fs.mkdirSync(path.join(dir, "../meadow/dev"), { recursive: true });
+  init(path.join(dir, "../meadow/dev"), {});
+  assert.equal(new Store(path.join(dir, "../meadow/dev")).config.name, "meadow");
+});
+
+test("an empty clone keeps its remote when it gets its two sides", (t) => {
+  const dir = folder(t);
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["remote", "add", "origin", "https://example.com/x.git"], { cwd: dir });
+  const { root } = initPublic(dir, {}, HUMAN);
+  assert.match(execFileSync("git", ["remote", "-v"], { cwd: root, encoding: "utf8" }), /example\.com/);
+  assert.equal(fs.existsSync(path.join(dir, ".git")), false);
+});
+
+test("files that are already there aren't moved: a ticket covers it, and moving them by hand finishes the job", (t) => {
+  const dir = folder(t);
+  fs.writeFileSync(path.join(dir, "app.ts"), "x");
+  assert.throws(() => initNamed(dir, {}, HUMAN), /already has files/);
+  const { root, ticket } = initPublic(dir, { name: "Orchard" }, HUMAN);
+  assert.equal(root, dir);
+  assert.match(ticket!.title, /dev\/ and release\//);
+  assert.equal(initPublic(dir, {}, HUMAN).ticket!.id, ticket!.id);
+  assert.equal(new Store(dir).read().tickets.length, 1);
+
+  const inside = fs.readdirSync(dir);
+  fs.mkdirSync(path.join(dir, "dev"));
+  for (const name of inside) fs.renameSync(path.join(dir, name), path.join(dir, "dev", name));
+  const split = initPublic(dir, {}, HUMAN);
+  assert.equal(split.root, path.join(dir, "dev"));
+  assert.equal(split.ticket, undefined);
+  assert.equal(new Store(split.root).get(ticket!.id).title, ticket!.title);
+  assert.ok(split.written.includes("hive/publish/config.yml"));
 });
