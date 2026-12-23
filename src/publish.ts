@@ -14,8 +14,8 @@ import path from "node:path";
 import { parse, stringify } from "yaml";
 import { HiveError, Store, isProject } from "./store.ts";
 
-const SETTINGS = "hive/publish";
-const OVERLAY = `${SETTINGS}/files/`;
+export const SETTINGS = "hive/publish";
+export const OVERLAY = `${SETTINGS}/files/`;
 
 /** What is wrong, how it looks, and what only looks like it. */
 const LEAKS: [string, RegExp, RegExp?][] = [
@@ -82,6 +82,8 @@ interface Last {
   trees: string[];
   /** Those whose text someone has read, and found fit for the public. */
   read: string[];
+  /** The private commit each tree came from. */
+  made: Record<string, string>;
 }
 
 interface Entry {
@@ -170,7 +172,8 @@ export function prepare(root: string, { adopt = false, hive }: { adopt?: boolean
 
   // Recorded before the checks below, so output that fails them can still be replaced next time.
   const trees = [...last.trees.filter((tree) => tree !== wanted), wanted];
-  writeLast(root, { from: git(root, "rev-parse", "HEAD"), base: committed, trees, read: last.read });
+  const from = git(root, "rev-parse", "HEAD");
+  writeLast(root, { from, base: committed, trees, read: last.read, made: { ...last.made, [wanted]: from } });
 
   const notes = [...furnish(root, target, files, hive)];
   if (treeOfFolder(target) !== wanted) throw new HiveError(`some files are missing from ${settings.to}. Its .gitignore probably hides them`);
@@ -263,7 +266,7 @@ export function checkPush(root: string, remote?: string, pushed?: string): strin
   return [...problems];
 }
 
-function readSettings(root: string): Settings {
+export function readSettings(root: string): Settings {
   const file = path.join(root, SETTINGS, "config.yml");
   if (!fs.existsSync(file)) throw new HiveError("this project has no public side yet. To give it one, run: hive init --public");
   let raw: Partial<Settings>;
@@ -283,9 +286,9 @@ function readSettings(root: string): Settings {
   };
 }
 
-function readLast(root: string): Last {
+export function readLast(root: string): Last {
   const raw = attempt(() => parse(fs.readFileSync(path.join(root, SETTINGS, "last.yml"), "utf8")) as Partial<Last>);
-  return { from: raw?.from ?? "", base: raw?.base ?? null, trees: raw?.trees ?? [], read: raw?.read ?? [] };
+  return { from: raw?.from ?? "", base: raw?.base ?? null, trees: raw?.trees ?? [], read: raw?.read ?? [], made: raw?.made ?? {} };
 }
 
 function writeLast(root: string, last: Last): void {
@@ -294,7 +297,18 @@ function writeLast(root: string, last: Last): void {
 
 /** What the lists select from the last commit. */
 function choose(root: string, settings: Settings): { files: Map<string, Entry>; unlisted: string[] } {
-  const all = entries(git(root, "ls-tree", "-r", "-z", "HEAD"));
+  const { chosen, unlisted } = select(entries(git(root, "ls-tree", "-r", "-z", "HEAD")), settings);
+  const files = new Map<string, Entry>();
+  for (const [name, { mode, sha }] of chosen) {
+    files.set(name, { mode, sha, content: mode === "160000" ? Buffer.alloc(0) : raw(root, "cat-file", "blob", sha) });
+  }
+  return { files, unlisted };
+}
+
+type Listing = Map<string, { mode: string; sha: string }>;
+
+/** Picks from a private commit's files, and gives them their public names. */
+export function select(all: Listing, settings: Settings): { chosen: Listing; unlisted: string[] } {
   const under = (entry: string, name: string) => (entry.endsWith("/") ? name.startsWith(entry) : name === entry);
   const chosen = new Map<string, { mode: string; sha: string }>();
   for (const listed of settings.files) {
@@ -307,12 +321,7 @@ function choose(root: string, settings: Settings): { files: Map<string, Entry>; 
   const unlisted = [...all.keys()].filter((name) => !chosen.has(name) && !["hive/", ...settings.private].some((entry) => under(entry, name)));
   for (const [name, file] of all) if (name.startsWith(OVERLAY)) chosen.set(name.slice(OVERLAY.length), file);
   if (!chosen.size) throw new HiveError(`${SETTINGS}/config.yml lists no files yet. Add what should be public to "files"`);
-
-  const files = new Map<string, Entry>();
-  for (const [name, { mode, sha }] of chosen) {
-    files.set(name, { mode, sha, content: mode === "160000" ? Buffer.alloc(0) : raw(root, "cat-file", "blob", sha) });
-  }
-  return { files, unlisted };
+  return { chosen, unlisted };
 }
 
 function leakFinder(root: string, settings: Settings): (where: string, text: string) => string[] {
@@ -405,7 +414,7 @@ function difference(target: string, tree: string, files: Map<string, Entry>): st
   return [...changed, ...[...there.keys()].filter((name) => !files.has(name)).map((name) => `remove  ${name}`)];
 }
 
-function entries(listing: string): Map<string, { mode: string; sha: string }> {
+export function entries(listing: string): Listing {
   return new Map(listing.split("\0").filter(Boolean).map((line) => {
     const [info = "", name = ""] = line.split("\t");
     const [mode = "", , sha = ""] = info.split(" ");
@@ -444,14 +453,15 @@ function cleanGit(): NodeJS.ProcessEnv {
 }
 
 function raw(cwd: string, ...args: string[]): Buffer {
-  return execFileSync("git", args, { cwd, env: cleanGit(), maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
+  // Without the setting, even `git status` takes the index lock for a moment, and someone else's `git add` fails.
+  return execFileSync("git", args, { cwd, env: { ...cleanGit(), GIT_OPTIONAL_LOCKS: "0" }, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
 }
 
-function git(cwd: string, ...args: string[]): string {
+export function git(cwd: string, ...args: string[]): string {
   return raw(cwd, ...args).toString("utf8").trimEnd();
 }
 
-function attempt<T>(work: () => T): T | null {
+export function attempt<T>(work: () => T): T | null {
   try {
     return work();
   } catch {

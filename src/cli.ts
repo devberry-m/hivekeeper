@@ -12,12 +12,13 @@ import { init, initNamed, initPublic } from "./init.ts";
 import { checkPush, devOf, markRead, prepare, publishes } from "./publish.ts";
 import { Reviews, renderAnswers } from "./reviews.ts";
 import { listProjects, notice, remember } from "./projects.ts";
+import { publicSide } from "./public.ts";
 import { ensure, find, forget, isRecorded, pageOf, record } from "./running.ts";
 import { serve } from "./server.ts";
 import {
   HiveError, Store, byPriority, findRoot, openDependencies, type Change, type Fields,
 } from "./store.ts";
-import { STATES, percent, quietFor, type Priority, type ReviewSummary, type State, type Ticket } from "./types.ts";
+import { STATES, percent, quietFor, type Priority, type ReleaseStage, type ReviewSummary, type State, type Ticket } from "./types.ts";
 import { readUsage, refreshUsage } from "./usage.ts";
 
 const HELP = `hive: shared tickets for people and coding agents
@@ -28,6 +29,7 @@ const HELP = `hive: shared tickets for people and coding agents
   hive init --public            The same split for this folder  [--never: don't offer to set it up again]
   hive board                    Open the live board, for all your projects  [--port 4680, --no-open, --stop]
   hive projects                 Your projects, and what waits for you in each
+  hive rename "Name"            Change this project's title. Its address on the board stays the same
   hive guide                    The workflow, written for agents
 
   hive new "Title"              [-d summary, --what text, --ac criterion, -p priority, -t tag,
@@ -45,7 +47,7 @@ const HELP = `hive: shared tickets for people and coding agents
   hive move <id> <state>        ${STATES.join(", ")}  [-m note]
   hive done <id>                [-m outcome]
 
-  hive review new <deck.yml>    Ask the user to choose or comment, and print a link  [--ticket id]
+  hive review new <deck.yml>    Ask the user to choose or comment, and print a link  [--ticket id, --follows review]
   hive review new "Title"       The same from files alone  [--image file, --media file, --doc file, -d intro]
   hive review <name>            The answers so far  [--wait until the user finishes]
   hive review                   Reviews and how far along they are
@@ -53,6 +55,7 @@ const HELP = `hive: shared tickets for people and coding agents
   hive usage                    Claude, Codex and Antigravity plan limits  [--refresh]
 
   hive publish                  Fill the public side from the last commit. Never commits or pushes  [--adopt]
+  hive publish status           What is public, what is only on the private side, and what comes next
   hive publish read             Say that the text it prepared has been read and suits the public  [commit]
   hive publish check            Look for private details in what a push there would send
 
@@ -74,7 +77,7 @@ function readArgs() {
         claim: { type: "boolean" }, dep: { type: "string", multiple: true },
         description: { type: "string", short: "d" }, git: { type: "string" },
         doc: { type: "string", multiple: true }, image: { type: "string", multiple: true }, media: { type: "string", multiple: true },
-        help: { type: "boolean", short: "h" }, hook: { type: "string" }, json: { type: "boolean" },
+        follows: { type: "string" }, help: { type: "boolean", short: "h" }, hook: { type: "string" }, json: { type: "boolean" },
         message: { type: "string", short: "m" }, milestone: { type: "string" }, name: { type: "string" },
         never: { type: "boolean" }, "no-open": { type: "boolean" }, port: { type: "string" }, prefix: { type: "string" },
         priority: { type: "string", short: "p" }, public: { type: "boolean" }, refresh: { type: "boolean" }, state: { type: "string" }, stop: { type: "boolean" },
@@ -116,10 +119,14 @@ async function run(): Promise<void> {
   switch (command) {
     case "status":
       return showStatus(store);
+    case "rename":
+      if (args.length > 1) throw new HiveError("put a name with spaces in quotes");
+      store.rename(need(args[0], "a name"));
+      return print(`This project is now called ${store.config.name}`);
     case "guide":
       return print(guide(store.config, publishes(root)));
     case "publish":
-      return runPublish(root, args);
+      return args[0] === "status" ? showPublic(store) : runPublish(root, args);
     case "board":
       return runBoard(store);
     case "new":
@@ -274,6 +281,36 @@ commit, and run hive publish again. When it all reads well: hive publish read`);
   if (done.changes) print("Committing and pushing the changes publishes them, so that waits for the user");
 }
 
+function showPublic(store: Store): void {
+  const side = publicSide(store);
+  if (opts.json) return json(side);
+  if (!side) throw new HiveError("this project has no public side yet. To give it one, run: hive init --public");
+  const { dev, public: out } = side;
+  const version = `${out.version || (out.last ? "no version yet" : "nothing published yet")}${out.since ? ` and ${count(out.since, "commit")} after it` : ""}`;
+  print(`${styleText("bold", "DEV")}     ${[dev.branch || "not in git", dev.unsaved && `${count(dev.unsaved, "file")} not committed`, dev.folder].filter(Boolean).join(", ")}`);
+  print(`${styleText("bold", "PUBLIC")}  ${[version, out.last && `last changed ${out.last.at.slice(0, 10)}`, out.address || out.folder].filter(Boolean).join(", ")}`);
+  if (side.problem) return print(styleText("red", side.problem));
+  if (side.commits.length) print(`\n${styleText("bold", side.generated ? "Only in DEV" : "Not pushed")}`);
+  for (const { sha, text } of side.commits.slice(0, 20)) print(`  ${styleText("dim", sha)} ${text}`);
+  if (side.commits.length > 20) print(`  and ${side.commits.length - 20} more`);
+  print(`\n${side.files.length ? `${count(side.files.length, "public file")} would change. ` : ""}${nextStep(side.stage, side.generated)}`);
+}
+
+/** What comes next for a release. */
+function nextStep(stage: ReleaseStage, generated: boolean): string {
+  switch (stage) {
+    case "behind": return generated ? "Next: hive publish" : "Next: commit it there";
+    case "prepared": return "Prepared. Next: read every change in the public folder, then hive publish read";
+    case "read": return "Prepared and read. Committing and pushing it there publishes, so that waits for the user";
+    case "committed": return "Committed on the public side. Pushing publishes it, so that waits for the user";
+    case "current": return "Everything is public";
+  }
+}
+
+function count(n: number, what: string): string {
+  return `${n} ${what}${n === 1 ? "" : "s"}`;
+}
+
 /** How to run this command again later, by paths that survive an update of Node. */
 function self(): string[] {
   const command = which("hive");
@@ -388,7 +425,7 @@ async function runReview(store: Store, args: string[]): Promise<void> {
         throw new HiveError(`the deck isn't valid YAML: ${(error as Error).message.split("\n")[0]}`);
       }
     }
-    if (opts.ticket && typeof deck === "object" && deck) deck = { ...deck, ticket: opts.ticket };
+    if (typeof deck === "object" && deck) deck = { ...deck, ...(opts.ticket && { ticket: opts.ticket }), ...(opts.follows && { follows: opts.follows }) };
     const base = quick || what === "-" ? process.cwd() : path.dirname(path.resolve(what));
     const created = reviews.create(deck, base, detectActor(opts.as));
     const url = `${pageOf(await ensure(store.root), store.root)}#review/${created.deck.id}`;
@@ -408,7 +445,8 @@ async function runReview(store: Store, args: string[]): Promise<void> {
 
 function reviewLine(item: ReviewSummary): string {
   const state = item.finished ? "finished" : `${item.answered}/${item.total} answered`;
-  return `${styleText("yellow", item.id)} ${item.title}${styleText("dim", `  [${[state, item.ticket].filter(Boolean).join(" · ")}]`)}`;
+  const round = item.round > 1 ? `round ${item.round}` : "";
+  return `${styleText("yellow", item.id)} ${item.title}${styleText("dim", `  [${[round, state, item.ticket].filter(Boolean).join(" · ")}]`)}`;
 }
 
 function openBrowser(url: string): void {

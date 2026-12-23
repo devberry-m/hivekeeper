@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentChildren } from "preact";
 import { Activity } from "./activity.tsx";
 import {
-  ApiError, EVENTS, STATES, ago, getBoard, patchTicket, quietFor, shortActor, startAgent, vendor, type AgentTool, type Board, type Change, type ReviewSummary, type State, type Ticket,
+  ApiError, EVENTS, STATES, ago, getBoard, getPublic, patchTicket, quietFor, shortActor, startAgent, vendor, type AgentTool, type Board, type Change, type PublicSide, type ReviewSummary, type State, type Ticket,
 } from "./api.ts";
 import { NewTicket } from "./new-ticket.tsx";
+import { Notices, useTab } from "./notices.tsx";
+import { Palette, PaletteButton, usePalette, type Action } from "./palette.tsx";
 import { ProjectPicker } from "./projects.tsx";
-import { ReviewList, ReviewPage } from "./review.tsx";
+import { PublicPage, Sides, onlyInDev } from "./public-side.tsx";
+import { Cover, ReviewList, ReviewPage } from "./review.tsx";
 import { TicketPanel } from "./ticket-panel.tsx";
 import { ThemePicker } from "./theme.tsx";
 import { UsageBar } from "./usage-bar.tsx";
@@ -23,10 +26,12 @@ export interface Toast {
 export function App() {
   const [board, setBoard] = useState<Board | null>(null);
   const [live, setLive] = useState(true);
-  const [view, setView] = useState<"board" | "reviews" | "activity">("board");
+  const [view, setView] = useState<"board" | "reviews" | "activity" | "public">("board");
+  const [side, setSide] = useState<PublicSide | null>(null);
   const [query, setQuery] = useState("");
   const [showDropped, setShowDropped] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [jumping, setJumping] = usePalette();
   const [toast, setToast] = useState<Toast | null>(null);
   const [selected, select] = useSelected();
   /** Goes up with every change on disk, so an open review knows to look again. */
@@ -37,6 +42,7 @@ export function App() {
     try {
       setBoard(await getBoard());
       setVersion((value) => value + 1);
+      setSide(await getPublic());
     } catch (error) {
       setToast({ text: (error as Error).message, tone: "error" });
     }
@@ -117,6 +123,7 @@ export function App() {
     return [...tickets, ...(board?.elsewhere ?? []).filter((ticket) => !here.has(ticket.id))];
   }, [board]);
   const ahead = useMemo(() => new Map((board?.elsewhere ?? []).map((ticket) => [ticket.id, ticket])), [board]);
+  const inDev = useMemo(() => onlyInDev(side), [side]);
   const visible = useMemo(() => everywhere.filter((ticket) => matches(ticket, query)), [everywhere, query]);
   const reviews = board?.reviews ?? [];
   const openReviews = reviews.filter((item) => !item.finished);
@@ -128,32 +135,44 @@ export function App() {
   const tab = (id: typeof view, label: string) => (
     <button aria-current={(reviewId ? "reviews" : view) === id ? "page" : undefined} onClick={() => go(id)}>{label}</button>
   );
+  const actions = (): Action[] => [
+    { group: "Go to", title: "Board", run: () => go("board") },
+    { group: "Go to", title: "Reviews", hint: openReviews.length ? `${openReviews.length} open` : "", run: () => go("reviews") },
+    { group: "Go to", title: "Activity", run: () => go("activity") },
+    ...(side ? [{ group: "Go to", title: "What is public", hint: side.public.version, run: () => go("public") }] : []),
+    { group: "Go to", title: "All projects", run: () => { location.href = "/all"; } },
+    { group: "Go to", title: "New ticket", hint: "N", run: () => setCreating(true) },
+    ...openReviews.map((item) => ({ group: "Reviews", title: item.title, hint: `${item.answered} of ${item.total}`, run: () => select(`review/${item.id}`) })),
+    // What is going on first, what is finished last.
+    ...["doing", "review", "ready", "backlog", "done", "dropped"].flatMap((state) => everywhere.filter((ticket) => ticket.state === state)).map((ticket) => ({
+      group: "Tickets", id: ticket.id, title: ticket.title, hint: STATES.find((state) => state.id === ticket.state)?.label ?? "", run: () => { setView("board"); select(ticket.id); },
+    })),
+  ];
   const current = everywhere.find((ticket) => ticket.id === selected);
   const dropped = everywhere.filter((ticket) => ticket.state === "dropped").length;
 
-  useEffect(() => {
-    if (board) document.title = `${board.project.name} · Hivekeeper`;
-  }, [board?.project.name]);
+  useTab(board?.project.name ?? "", openReviews.length + tickets.filter((ticket) => ticket.state === "review").length);
 
   return (
     <>
       <header class="sidebar">
-        <div class="brand">
-          <img src="/icon.svg" alt="" width="26" height="26" />
-          <ProjectPicker name={board?.project.name ?? "Hivekeeper"} />
-        </div>
+        <Brand />
+        {board && <ProjectPicker name={board.project.name} />}
+        {side && <Sides side={side} current={view === "public" && !reviewId} open={() => go("public")} />}
         <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
         <nav class="tabs" aria-label="Views">
           {tab("board", "Board")}
           {tab("reviews", openReviews.length ? `Reviews (${openReviews.length})` : "Reviews")}
           {tab("activity", "Activity")}
         </nav>
+        <PaletteButton show={() => setJumping(true)} />
         {!reviewId && <input
           ref={search} type="search" placeholder="Filter  /" aria-label="Filter tickets" value={query}
           onInput={(event) => setQuery(event.currentTarget.value)}
         />}
         <span class="spacer" />
         {!live && <span class="offline" role="status">Disconnected, retrying</span>}
+        <Notices />
         <ThemePicker />
       </header>
 
@@ -166,17 +185,18 @@ export function App() {
         )}
 
         <div class="workspace">
-          {reviewId && <ReviewPage key={reviewId} id={reviewId} version={version} openTicket={(id) => { setView("board"); select(id); }} />}
+          {reviewId && <ReviewPage key={reviewId} id={reviewId} version={version} next={openReviews.find((item) => item.id !== reviewId)} openReview={(id) => select(`review/${id}`)} openTicket={(id) => { setView("board"); select(id); }} />}
           <main hidden={reviewId !== ""}>
             {board && view === "reviews" && <ReviewList reviews={reviews} open={(id) => select(`review/${id}`)} />}
             {board && view === "activity" && <Activity tickets={visible} open={select} />}
+            {board && view === "public" && side && <PublicPage side={side} tickets={everywhere} open={select} />}
             {board && view === "board" && (
               <>
                 <div class="board">
                   {STATES.filter((state) => state.id !== "dropped" || showDropped).map((state) => (
                     <Column
                       key={state.id} state={state} tickets={visible.filter((ticket) => ticket.state === state.id)}
-                      all={tickets} ahead={ahead} filtered={query.trim() !== ""} selected={selected} open={select}
+                      all={tickets} ahead={ahead} dev={state.id === "done" ? inDev : NONE} filtered={query.trim() !== ""} selected={selected} open={select}
                       move={(id) => void apply(id, { state: state.id })}
                     >
                       {state.id === "review" && openReviews.length > 0 && openReviews.map((item) => (
@@ -198,9 +218,10 @@ export function App() {
           )}
         </div>
 
-        <UsageBar />
+        {!reviewId && <UsageBar />}
       </div>
 
+      {jumping && <Palette actions={actions()} close={() => setJumping(false)} />}
       {creating && (
         <NewTicket
           close={() => setCreating(false)}
@@ -236,6 +257,7 @@ function matches(ticket: Ticket, query: string): boolean {
   return query.toLowerCase().split(/\s+/).every((word) => haystack.includes(word));
 }
 
+const NONE = new Set<string>();
 const RANK = { urgent: 0, high: 1, medium: 2, low: 3 };
 const lastChange = (ticket: Ticket) => ticket.log.at(-1)?.at ?? ticket.updated;
 
@@ -245,6 +267,8 @@ interface ColumnProps {
   all: Ticket[];
   /** Newer copies on other branches, by id. */
   ahead: Map<string, Ticket>;
+  /** Finished here, but not public yet. */
+  dev: Set<string>;
   filtered: boolean;
   selected: string;
   open: (id: string) => void;
@@ -253,7 +277,7 @@ interface ColumnProps {
   children?: ComponentChildren;
 }
 
-function Column({ state, tickets, all, ahead, filtered, selected, open, move, children }: ColumnProps) {
+function Column({ state, tickets, all, ahead, dev, filtered, selected, open, move, children }: ColumnProps) {
   const extra = Array.isArray(children) ? children.length : 0;
   const [over, setOver] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -280,7 +304,7 @@ function Column({ state, tickets, all, ahead, filtered, selected, open, move, ch
       <h2>{state.label} <span class="count">{tickets.length + extra}</span></h2>
       <div class="cards">
         {children}
-        {shown.map((ticket) => <Card key={ticket.id} ticket={ticket} ahead={ahead.get(ticket.id)} all={all} active={ticket.id === selected} open={open} />)}
+        {shown.map((ticket) => <Card key={ticket.id} ticket={ticket} ahead={ahead.get(ticket.id)} dev={dev.has(ticket.id)} all={all} active={ticket.id === selected} open={open} />)}
         {tickets.length + extra === 0 && <p class="empty">{filtered ? "No matches" : state.empty}</p>}
         {shown.length < sorted.length && (
           <button class="quiet" onClick={() => setExpanded(true)}>Show {sorted.length - shown.length} more</button>
@@ -290,7 +314,7 @@ function Column({ state, tickets, all, ahead, filtered, selected, open, move, ch
   );
 }
 
-function Card({ ticket, ahead, all, active, open }: { ticket: Ticket; ahead: Ticket | undefined; all: Ticket[]; active: boolean; open: (id: string) => void }) {
+function Card({ ticket, ahead, dev, all, active, open }: { ticket: Ticket; ahead: Ticket | undefined; dev: boolean; all: Ticket[]; active: boolean; open: (id: string) => void }) {
   const done = ticket.criteria.filter((item) => item.done).length;
   const closed = ticket.state === "done" || ticket.state === "dropped";
   const waiting = closed ? [] : waitingOn(ticket, all);
@@ -303,6 +327,7 @@ function Card({ ticket, ahead, all, active, open }: { ticket: Ticket; ahead: Tic
       <div class="card-top">
         <span class="id">{ticket.id}</span>
         {!closed && ticket.priority !== "medium" && <span class={`priority ${ticket.priority}`}>{ticket.priority}</span>}
+        {dev && <span class="side-tag dev" title="Done, but not public yet">DEV</span>}
         {ticket.criteria.length > 0 && <span class="progress" title="Acceptance criteria met">{done}/{ticket.criteria.length}</span>}
       </div>
       <button class="card-title" aria-expanded={active}>{ticket.title}</button>
@@ -325,6 +350,7 @@ function ReviewCard({ review, open }: { review: ReviewSummary; open: () => void 
   return (
     <article class="card review-card" onClick={open}>
       <div class="card-top"><span class="id">Review{review.ticket && ` for ${review.ticket}`}</span><span class="progress">{review.answered}/{review.total}</span></div>
+      <Cover review={review} />
       <button class="card-title">{review.title}</button>
       <p class="claim"><Agent name={review.author} /> <time>{ago(review.created)}</time></p>
     </article>
@@ -336,6 +362,16 @@ export function waitingOn(ticket: Ticket, all: Ticket[]): string[] {
     const state = all.find((item) => item.id === id)?.state;
     return state !== "done" && state !== "dropped";
   });
+}
+
+/** The way to the page of all projects. */
+export function Brand({ here = false }: { here?: boolean }) {
+  return (
+    <a class="brand" href="/all" title="All projects" aria-current={here ? "page" : undefined}>
+      <img src="/icon.svg" alt="" width="26" height="26" />
+      <span>Hivekeeper</span>
+    </a>
+  );
 }
 
 export function Agent({ name }: { name: string }) {

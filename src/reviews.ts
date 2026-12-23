@@ -8,7 +8,7 @@ import { parse, stringify } from "yaml";
 import { HUMAN, type Actor } from "./actor.ts";
 import { HiveError, slug, type Problem, type Store } from "./store.ts";
 import {
-  isAnswered, reviewProgress, VERDICTS, type Answer, type Answers, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary,
+  isAnswered, reviewProgress, VERDICTS, type Answer, type Answers, type Deck, type OpenedReview, type Picture, type Pin, type Review, type ReviewItem, type ReviewSummary,
 } from "./types.ts";
 
 export const IMAGE_TYPES: Record<string, string> = {
@@ -21,6 +21,7 @@ export const MEDIA_TYPES: Record<string, string> = {
   ".mp4": "video/mp4", ".webm": "video/webm",
 };
 const DOC_TYPES = [".md", ".txt"];
+export const PAGE_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8" };
 
 export interface AnswerPatch {
   items?: Record<string, Partial<Answer>>;
@@ -39,6 +40,33 @@ export class Reviews {
     this.dir = path.join(store.root, "hive", "reviews");
   }
 
+  /** Everything about one review, for its page. */
+  open(ref: string): OpenedReview {
+    const review = this.get(ref);
+    return { ...review, docs: this.docs(review), ...this.history(review.deck) };
+  }
+
+  /** The review this one carries on from, and how many there have been in a row. */
+  private history(deck: Deck): { previous: Review | null; round: number } {
+    const seen = new Set([deck.id]);
+    let previous: Review | null = null;
+    const ids = new Set(this.ids());
+    // Only by its full id: part of one could fit another review once the right one is gone.
+    for (let follows = deck.follows; follows && !seen.has(follows);) {
+      seen.add(follows);
+      if (!ids.has(follows)) break;
+      // An earlier round that can't be read is no reason not to show this one.
+      try {
+        const review = this.get(follows);
+        previous ??= review;
+        follows = review.deck.follows;
+      } catch {
+        break;
+      }
+    }
+    return { previous, round: seen.size };
+  }
+
   /** Newest first. */
   list(): { reviews: ReviewSummary[]; problems: Problem[] } {
     const reviews: ReviewSummary[] = [];
@@ -47,9 +75,14 @@ export class Reviews {
       try {
         const { deck, answers } = this.get(id);
         const { answered, total } = reviewProgress(deck.sections, answers);
+        const items = deck.sections.flatMap((section) => section.items);
+        const names = items.length > 1 ? items.map((item) => item.title) : [deck.intro.split("\n")[0]!];
         reviews.push({
-          id, title: deck.title, ticket: deck.ticket, author: deck.author, created: deck.created,
+          id, round: this.history(deck).round, title: deck.title, ticket: deck.ticket, author: deck.author, created: deck.created,
           finished: answers.finished, total, answered,
+          cover: items.flatMap((item) => [...item.images, ...item.compare.slice(1)])[0]?.src ?? "",
+          about: names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : ""),
+          picked: items.filter((item) => answers.items[item.id]?.verdict === "pick").map((item) => item.title),
         });
       } catch (error) {
         problems.push({ file: `hive/reviews/${id}`, message: (error as Error).message });
@@ -71,6 +104,11 @@ export class Reviews {
    */
   create(input: unknown, base: string, actor: Actor): Review {
     const deck = this.normalise(asObject(input, "a deck"));
+    if (deck.follows) {
+      const before = this.get(deck.follows).deck;
+      deck.follows = before.id;
+      if (this.store.read().tickets.some((ticket) => ticket.id === before.ticket)) deck.ticket ||= before.ticket;
+    }
     if (deck.ticket) deck.ticket = this.store.get(deck.ticket).id;
     deck.author = actor.name;
     deck.created = this.store.stamp();
@@ -86,6 +124,7 @@ export class Reviews {
       for (const item of deck.sections.flatMap((section) => section.items)) {
         for (const picture of [...item.images, ...item.compare]) picture.src = place(picture.src, Object.keys(IMAGE_TYPES));
         for (const clip of item.media) clip.src = place(clip.src, Object.keys(MEDIA_TYPES));
+        for (const page of item.pages) page.src = place(page.src, Object.keys(PAGE_TYPES));
         if (item.doc) item.doc = place(item.doc, DOC_TYPES);
       }
 
@@ -105,9 +144,10 @@ export class Reviews {
   answer(ref: string, patch: AnswerPatch): Review {
     return this.store.locked(() => {
       const { deck, answers } = this.get(ref);
-      const known = new Set(deck.sections.flatMap((section) => section.items.map((item) => item.id)));
+      const known = new Map(deck.sections.flatMap((section) => section.items.map((item) => [item.id, item])));
       for (const [id, change] of Object.entries(patch.items ?? {})) {
-        if (!known.has(id)) throw new HiveError(`this review has no item "${id}"`, 404);
+        const item = known.get(id);
+        if (!item) throw new HiveError(`this review has no item "${id}"`, 404);
         const next = checkAnswer({ ...(answers.items[id] ?? EMPTY), ...change });
         if (isAnswered(next)) answers.items[id] = next;
         else delete answers.items[id];
@@ -138,7 +178,7 @@ export class Reviews {
   }
 
   /** The text of each document in a deck. A missing file is shown as such, not as a broken page. */
-  docs({ deck }: Review): Record<string, string> {
+  private docs({ deck }: Review): Record<string, string> {
     const docs: Record<string, string> = {};
     for (const { doc } of deck.sections.flatMap((section) => section.items)) {
       if (!doc) continue;
@@ -151,12 +191,12 @@ export class Reviews {
     return docs;
   }
 
-  /** Only pictures and clips the deck names can be fetched, whatever path is asked for. */
+  /** Only pictures, clips and pages the deck names can be fetched, whatever path is asked for. */
   file(ref: string, src: string): string {
     const named = this.get(ref).deck.sections.some((section) =>
-      section.items.some((item) => [...item.images, ...item.compare, ...item.media].some((picture) => picture.src === src)));
+      section.items.some((item) => [...item.images, ...item.compare, ...item.media, ...item.pages].some((picture) => picture.src === src)));
     if (!named) throw new HiveError("Not found", 404);
-    return this.locate(src, Object.keys({ ...IMAGE_TYPES, ...MEDIA_TYPES }));
+    return this.locate(src, Object.keys({ ...IMAGE_TYPES, ...MEDIA_TYPES, ...PAGE_TYPES }));
   }
 
   private ids(): string[] {
@@ -216,7 +256,7 @@ export class Reviews {
     const used = new Set<string>();
     const sections = raw.sections === undefined ? [{ items: raw.items, choice: raw.choice }] : asList(raw.sections, "sections");
     const deck: Deck = {
-      id: "", title, intro: str(raw.intro), ticket: str(raw.ticket), author: str(raw.author), created: str(raw.created),
+      id: "", title, intro: str(raw.intro), ticket: str(raw.ticket), author: str(raw.author), created: str(raw.created), follows: str(raw.follows),
       sections: sections.map((value) => {
         const section = asObject(value, "a section");
         if (section.choice !== undefined && section.choice !== "single") throw new HiveError("expected choice: single");
@@ -253,6 +293,10 @@ export function renderAnswers({ deck, answers }: Review): string {
       const parts = answer ? [answer.verdict.toUpperCase(), answer.stars ? `${answer.stars}/5 stars` : ""].filter(Boolean) : [];
       lines.push("", `- ${item.title} (${item.id}): ${parts.join(", ") || (isAnswered(answer) ? "commented" : section.choice ? "not selected" : "no answer")}`);
       if (answer?.comment.trim()) lines.push(...answer.comment.trim().split("\n").map((line) => `  > ${line}`));
+      for (const pin of answer?.pins ?? []) {
+        const gone = [...item.images, ...item.compare].some((picture) => picture.src === pin.src) ? "" : " (no longer in the review)";
+        lines.push(`  - On ${pin.src}${gone}, ${pin.x}% from the left and ${pin.y}% from the top: ${pin.text.trim().replace(/\s*\n\s*/g, " / ") || "marked, without a note"}`);
+      }
     }
   }
   return lines.join("\n");
@@ -280,6 +324,7 @@ function toItem(value: unknown, used: Set<string>): ReviewItem {
     });
   const images = [...(raw.image ? pictures([raw.image], "image") : []), ...pictures(raw.images, "images")];
   const media = pictures(raw.media, "media");
+  const pages = [...(raw.page ? pictures([raw.page], "page") : []), ...pictures(raw.pages, "pages")];
   const compare = pictures(raw.compare, "compare");
   if (compare.length !== 0 && compare.length !== 2) throw new HiveError(`compare of "${title}" needs exactly two pictures`);
 
@@ -287,14 +332,22 @@ function toItem(value: unknown, used: Set<string>): ReviewItem {
   let id = stem;
   for (let n = 2; used.has(id); n++) id = `${stem}-${n}`;
   used.add(id);
-  return { id, title, text: str(raw.text), images, media, compare, doc: str(raw.doc) };
+  return { id, title, text: str(raw.text), images, media, compare, pages, doc: str(raw.doc) };
 }
 
 function checkAnswer(answer: Answer): Answer {
-  const { stars, verdict, comment } = answer;
+  const { stars, verdict, comment, pins = [] } = answer;
   if (!Number.isInteger(stars) || stars < 0 || stars > 5) throw new HiveError("stars must be 0 to 5");
   if (verdict !== "" && !VERDICTS.includes(verdict)) throw new HiveError(`"${verdict}" is not a verdict`);
-  return { stars, verdict, comment: String(comment) };
+  const share = (value: unknown) => typeof value === "number" && value >= 0 && value <= 100;
+  const kept = asList(pins, "pins").map((value) => {
+    const pin = asObject(value, "a pin") as unknown as Pin;
+    // Not whether the item has that picture: an agent may have swapped it, and what was said about it still counts.
+    if (typeof pin.src !== "string" || !pin.src) throw new HiveError("a pin needs the picture it is on");
+    if (!share(pin.x) || !share(pin.y)) throw new HiveError("a pin sits at 0 to 100 percent");
+    return { src: pin.src, x: pin.x, y: pin.y, text: String(pin.text ?? "") };
+  });
+  return { stars, verdict, comment: String(comment), ...(kept.length ? { pins: kept } : {}) };
 }
 
 /** Leaves empty fields out of deck.yml. */

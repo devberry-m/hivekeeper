@@ -5,8 +5,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { keyOf, listProjects, notice, remember } from "../src/projects.ts";
+import { keyOf, listProjects, notice, remember, searchProjects } from "../src/projects.ts";
+import { Reviews } from "../src/reviews.ts";
 import { serve } from "../src/server.ts";
+import type { Survey } from "../src/types.ts";
 import { CLAUDE, project } from "./helpers.ts";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -60,4 +62,37 @@ test("a second project joins the board that is already running", async (t) => {
   assert.match(await hive(second.root, "board", "--stop"), /Stopped/);
   await ended;
   assert.match(await hive(second.root, "board", "--stop"), /isn't running/);
+});
+
+test("the page of all projects brings together what waits, who works and what happened", async (t) => {
+  const store = project(t);
+  notice(store.root);
+  store.create({ title: "Look at this", state: "review" }, CLAUDE);
+  store.create({ title: "Under way", criteria: ["One", "Two"] }, CLAUDE);
+  store.claim("2", CLAUDE);
+  store.check("2", [0], true, CLAUDE);
+  new Reviews(store).create({ title: "Which?", items: [{ title: "This" }, { title: "That" }] }, store.root, CLAUDE);
+  const board = await serve(store, 0);
+  t.after(() => board.close());
+  const surveys = (await (await fetch(new URL("/api/overview", board.url))).json()) as Survey[];
+  const mine = surveys.find((survey) => survey.project.key === keyOf(store.root))!;
+  assert.deepEqual(mine.waiting.map((entry) => [entry.title, entry.done, entry.total]), [["Which?", 0, 2], ["Look at this", 0, 0]]);
+  assert.match(mine.waiting[0]!.link, /^review\/.*which/);
+  assert.deepEqual(mine.doing.map((entry) => [entry.title, entry.by, entry.done, entry.total]), [["Under way", CLAUDE.name, 1, 2]]);
+  assert.equal(mine.project.waiting, 2);
+  assert.deepEqual([...mine.log].sort((a, b) => b.at.localeCompare(a.at)), mine.log);
+  assert.ok(mine.log.some((line) => line.title === "Under way"));
+});
+
+test("searching all projects finds titles first, then text, and shows the line that matched", (t) => {
+  const [first, second] = [project(t), project(t)];
+  for (const store of [first, second]) notice(store.root);
+  first.create({ title: "Quokka in the text", state: "done" }, CLAUDE);
+  second.create({ title: "Something else", what: "One line.\n\nThe quokka sits here in the text." }, CLAUDE);
+  const found = searchProjects("quokka TEXT");
+  assert.deepEqual(found.map((item) => [item.project.key, item.title, item.text]), [
+    [keyOf(first.root), "Quokka in the text", ""],
+    [keyOf(second.root), "Something else", "The quokka sits here in the text."],
+  ]);
+  assert.deepEqual(searchProjects("  "), []);
 });

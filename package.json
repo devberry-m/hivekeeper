@@ -1,6 +1,6 @@
 {
   "name": "hivekeeper",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Shared tickets, handoffs and a live board for people working with coding agents.",
   "type": "module",
   "license": "MIT",

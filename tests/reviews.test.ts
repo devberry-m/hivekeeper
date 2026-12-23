@@ -153,3 +153,94 @@ test("clips are copied with the deck and can be fetched in parts", async (t) => 
   assert.deepEqual(await get("bytes=5-99"), [206, "bytes 5-9/10", "56789"]);
   assert.deepEqual(await get("bytes=10-"), [416, "bytes */10", ""]);
 });
+
+test("the list says what a review is about, shows its first picture and names what was picked", (t) => {
+  const { store, reviews } = setUp(t);
+  const { deck } = reviews.create({ title: "Many", items: ["A", "B", "C", "D", "E", "F"].map((title) => ({ title, ...(title === "C" ? { image: "in.png" } : {}) })) }, store.root, CLAUDE);
+  reviews.create({ title: "One", intro: "Read this.\nThen that.", items: [{ title: "Text" }] }, store.root, CLAUDE);
+  reviews.answer(deck.id, { items: { b: { verdict: "pick" }, d: { verdict: "reject" } } });
+  const listed = new Map(reviews.list().reviews.map((item) => [item.title, item]));
+  assert.deepEqual([listed.get("Many")!.about, listed.get("Many")!.cover, listed.get("Many")!.picked], ["A, B, C, D, E and 1 more", "in.png", ["B"]]);
+  assert.deepEqual([listed.get("One")!.about, listed.get("One")!.cover, listed.get("One")!.picked], ["Read this.", "", []]);
+});
+
+test("notes pinned on a picture count as an answer and tell the agent where they are", (t) => {
+  const { store, reviews } = setUp(t);
+  const { deck } = reviews.create({ title: "Pins", items: [{ title: "A", image: "in.png" }, { title: "B" }] }, store.root, CLAUDE);
+  const pin = { src: "in.png", x: 62.5, y: 18, text: "Too close\nto the edge" };
+  reviews.answer(deck.id, { items: { a: { pins: [pin] } } });
+  reviews.answer(deck.id, { items: { a: { comment: "Nearly" } } });
+  const review = reviews.get(deck.id);
+  assert.deepEqual(review.answers.items.a!.pins, [pin]);
+  assert.match(renderAnswers(review), /Answered: 1 of 2[\s\S]*> Nearly\n  - On in\.png, 62\.5% from the left and 18% from the top: Too close \/ to the edge/);
+
+  // Saved while it is being typed: the space at the end is part of the next word.
+  reviews.answer(deck.id, { items: { a: { pins: [{ ...pin, text: "make this " }] } } });
+  assert.equal(reviews.get(deck.id).answers.items.a!.pins![0]!.text, "make this ");
+  assert.throws(() => reviews.answer(deck.id, { items: { a: { pins: [{ ...pin, src: "" }] } } }), /needs the picture/);
+  assert.throws(() => reviews.answer(deck.id, { items: { a: { pins: [{ ...pin, x: 140 }] } } }), /0 to 100/);
+  reviews.answer(deck.id, { items: { a: { pins: [], comment: "" } } });
+  assert.deepEqual(reviews.get(deck.id).answers.items, {});
+});
+
+test("a note stays when its picture is swapped, and doesn't stop later answers", (t) => {
+  const { store, reviews } = setUp(t);
+  const { deck } = reviews.create({ title: "Swap", items: [{ title: "A", image: "in.png" }] }, store.root, CLAUDE);
+  reviews.answer(deck.id, { items: { a: { pins: [{ src: "in.png", x: 10, y: 20, text: "Redder" }] } } });
+  const file = path.join(store.root, "hive/reviews", deck.id, "deck.yml");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("in.png", "new.png"));
+  const review = reviews.answer(deck.id, { items: { a: { verdict: "pick" } }, finished: true });
+  assert.match(renderAnswers(review), /PICK\n  - On in\.png \(no longer in the review\), 10% from the left and 20% from the top: Redder/);
+});
+
+test("a page runs shut in: scripts of its own, but no way to the board or out", async (t) => {
+  const { store, outside, reviews } = setUp(t);
+  fs.writeFileSync(path.join(outside, "mock.html"), "<script>1</script>");
+  fs.writeFileSync(path.join(store.root, "other.html"), "not in the deck");
+  const { deck } = reviews.create({ title: "Try", items: [{ title: "A", page: path.join(outside, "mock.html") }, { title: "B", image: "in.png" }] }, store.root, CLAUDE);
+  const [page] = deck.sections[0]!.items[0]!.pages;
+  assert.equal(page!.src, `hive/reviews/${deck.id}/media/mock.html`);
+  const running = await serve(store, 0);
+  t.after(() => running.close());
+  const get = (src: string) => fetch(new URL(`/api/reviews/${deck.id}/file?src=${encodeURIComponent(src)}`, running.url));
+  const answer = await get(page!.src);
+  assert.equal(await answer.text(), "<script>1</script>");
+  const policy = answer.headers.get("content-security-policy")!;
+  assert.match(policy, /default-src 'none'.*sandbox allow-scripts$/);
+  assert.doesNotMatch(policy, /allow-same-origin|connect-src|https?:/);
+  assert.doesNotMatch((await get("in.png")).headers.get("content-security-policy")!, /script/);
+  assert.equal((await get("other.html")).status, 404);
+});
+
+test("a review that follows another brings its answers along and counts the rounds", (t) => {
+  const { store, reviews } = setUp(t);
+  const ticket = store.create({ title: "Menu" }, CLAUDE).ticket;
+  const make = (title: string, more: object = {}) => reviews.create({ title, items: [{ title: "Sidebar" }], ...more }, store.root, CLAUDE).deck;
+  const first = make("Menus", { ticket: ticket.id });
+  reviews.answer(first.id, { items: { sidebar: { verdict: "tweak", comment: "Wider" } } });
+  const second = make("Wider menus", { follows: "menus" });
+  assert.deepEqual([second.follows, second.ticket], [first.id, ticket.id]);
+  const third = make("Third try", { follows: second.id });
+
+  const opened = reviews.open(second.id);
+  assert.deepEqual([opened.round, opened.previous?.answers.items.sidebar?.comment], [2, "Wider"]);
+  assert.deepEqual(new Map(reviews.list().reviews.map((item) => [item.id, item.round])), new Map([[third.id, 3], [second.id, 2], [first.id, 1]]));
+  assert.throws(() => make("Lost", { follows: "nothing-like-it" }), /no review/);
+
+  fs.rmSync(path.join(store.root, "hive/reviews", second.id), { recursive: true });
+  assert.deepEqual([reviews.open(third.id).round, reviews.open(third.id).previous], [2, null]);
+});
+
+test("a round whose first one was deleted doesn't mistake another review for it", (t) => {
+  const { store, reviews } = setUp(t);
+  const ticket = store.create({ title: "Logo" }, CLAUDE).ticket;
+  const make = (more: object = {}) => reviews.create({ title: "Logo", items: [{ title: "A" }], ...more }, store.root, CLAUDE).deck;
+  const first = make({ ticket: ticket.id });
+  const second = make({ follows: first.id });
+  assert.ok(second.id.startsWith(first.id));
+  fs.rmSync(path.join(store.root, "hive/reviews", first.id), { recursive: true });
+  assert.equal(reviews.open(second.id).previous, null);
+
+  fs.rmSync(path.join(store.root, "hive/tickets", fs.readdirSync(path.join(store.root, "hive/tickets")).find((name) => name.includes("logo"))!));
+  assert.equal(make({ follows: second.id }).ticket, "");
+});

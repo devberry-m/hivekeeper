@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { percent, type Usage } from "../src/types.ts";
+import { pace, percent, type Usage } from "../src/types.ts";
 import { parseAntigravity, parseClaude, parseCodex } from "../src/usage.ts";
 
 const limit = (group: string, used: number, resets: string, model?: string) => ({
@@ -96,4 +96,17 @@ test("Codex lists separate limits without repeating the legacy bucket", () => {
     { name: "Codex: Other", windows: [{ name: "Weekly", used: 0, resets: "" }] },
   ]);
   assert.equal(parseCodex('{"id":2,"result":{"rateLimits":{"primary":null}}}'), null);
+});
+
+test("pace compares what is used with the time that has passed", () => {
+  const now = Date.parse("2026-01-10T12:00:00Z");
+  const inHours = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+  // Two and a half of five hours in, with a quarter used: half will be left.
+  assert.deepEqual(pace({ name: "5-hour", used: 25, resets: inHours(2.5) }, now), { passed: 50, expected: 50, out: "" });
+  // Half a week in, with three quarters used: the rest lasts a third as long again.
+  assert.deepEqual(pace({ name: "Weekly Fable", used: 75, resets: inHours(84) }, now), { passed: 50, expected: 150, out: inHours(28) });
+  assert.equal(pace({ name: "Weekly", used: 1, resets: inHours(167) }, now)!.expected, null);
+  assert.equal(pace({ name: "Weekly", used: 100, resets: inHours(84) }, now)!.out, "");
+  assert.equal(pace({ name: "Weekly", used: 0, resets: "" }, now), null);
+  assert.equal(pace({ name: "Monthly", used: 5, resets: inHours(5) }, now), null);
 });

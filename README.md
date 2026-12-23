@@ -1,25 +1,36 @@
 # Hivekeeper
 
-*Manage the hive, not the bees.*
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+  <img alt="Hivekeeper. Manage the hive, not the bees." src="docs/banner-light.svg">
+</picture>
 
 Hivekeeper gives you and your coding agents one shared place for tickets, handoffs and decisions. Agents
 use a small command line tool, you use a live board, and everything is plain Markdown and YAML in your project.
 
 It works with Claude Code, Codex and Antigravity, and with anything else that can read `AGENTS.md` and run a command.
 
-![The board, with a ticket open showing its handoff note and acceptance criteria](docs/board.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/board-dark.png">
+  <img alt="The board of a project: tickets from backlog to done, two reviews waiting, and how much of each plan is used" src="docs/board-light.png">
+</picture>
 
 ## Why
 
 Agents are good at doing a piece of work and bad at remembering it. A session ends or hits a usage limit, and
 the next one starts from nothing. Two sessions pick up the same job. You are asked to choose between three
-designs described in a terminal.
+designs described in a terminal. With a ticket, the work goes on:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/relay-dark.svg">
+  <img alt="One ticket on its way: Claude Code claims it and hits a limit, Codex carries on from the handoff, and you pick" src="docs/relay-light.svg">
+</picture>
 
 - **Tickets** hold what needs doing, how to tell it's done, and a log of who did what.
 - **Claims** stop two sessions starting the same ticket.
 - **Handoffs** say where things stand, so any later session can carry on. Tickets that go quiet are pointed out.
-- **Reviews** put options, pictures, sound, video, comparisons and documents on a page where you rate, pick and comment.
-- **Usage** shows how much of your Claude, Codex and Antigravity limits is left, and when they reset.
+- **Reviews** put options, pictures, working mock-ups, sound, video and documents on a page where you rate, pick and comment.
+- **Usage** shows how much of your Claude, Codex and Antigravity limits is left, and whether it will last until they reset.
 
 A ready ticket has a button to open Claude Code, Codex or Antigravity on it. Hivekeeper doesn't supervise, retry
 or schedule agents after that. The tools you already use do that well.
@@ -50,8 +61,19 @@ that uses it, the agent's first reply has a link to the board. Anywhere else, th
 folder up. It adds one hook to each tool's own settings, and `hive hello off` takes it out. Codex asks you to approve
 the hook once, under `/hooks`.
 
-One board shows all your projects. A project joins the list the first time you use `hive` in it, and the board
-tells you when another one is waiting for you.
+### All your projects
+
+One board shows them all. A project joins the first time you use `hive` in it, and is named after its folder until
+you run `hive rename "<name>"`. Click the Hivekeeper name for a page with what waits for you, who is working and what
+happened since you last looked.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/all-dark.png">
+  <img alt="The page of all projects: what is waiting for you, what is in progress, and the latest log lines from every project" src="docs/all-light.png">
+</picture>
+
+- **Ctrl+K** jumps to any ticket, review or project, and finds words in the tickets of all of them.
+- **The browser tab** counts what waits for you. *Notify me* also says so on the desktop, for every project.
 
 ### Starting an agent
 
@@ -65,7 +87,23 @@ found, set `HIVE_TERMINAL` before `hive board` to a command that takes a program
 An agent describes a review in a short file, or passes pictures and clips straight to `hive review new`, and gives you
 the link. Answers save as you go, and the agent can wait for you to finish.
 
-![A review page with three calendar layouts and one of them selected](docs/review.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/review-dark.png">
+  <img alt="A review with three layouts for a home screen. One is picked, and shows what was said about it in the round before" src="docs/review-light.png">
+</picture>
+
+- **One at a time** shows each item as large as the screen allows, with a key for every answer.
+- **Notes on the picture** mark the exact spot you mean. The agent gets the place along with the text.
+- **Compare pictures** puts any two next to each other, under a slider, blinking, or as only their difference.
+- **This or that** shows options in pairs until one is left.
+- **Mock-ups** are pages you can try at phone, tablet and desktop size. They run shut in, without access to the board
+  or the internet.
+- **Rounds** follow each other. The next one shows what you said last time, and the old picture next to the new one.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/notes-dark.png">
+  <img alt="One option filling the screen, with two numbered notes pinned on the picture" src="docs/notes-light.png">
+</picture>
 
 ## Projects with a public side
 
@@ -78,8 +116,14 @@ two sides, and `hive init --public` does the same for an empty folder you are in
   release/   public repository: made from dev/, one commit per release
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/sides-dark.svg">
+  <img alt="Code, tests and the README go from dev to release through hive publish. Tickets, reviews and notes stay in dev" src="docs/sides-light.svg">
+</picture>
+
 List what is public in `dev/hive/publish/config.yml`. `hive publish` then fills `release/` from the last commit in `dev/`,
-and leaves committing and pushing to you.
+and leaves committing and pushing to you. The board shows both sides: which version is public, which finished tickets
+and files are only in `dev/`, and which step comes next. `hive publish status` says the same in the terminal.
 
 - **Files are private until you list them.** Anything in no list is named each time, and `hive/` can't be listed.
 - **It stops at private details:** email addresses, home folder paths, private network addresses, keys, and words you
@@ -136,7 +180,8 @@ haven't fetched from each other can still pick the same one, which `hive doctor`
 
 The board and `hive usage` ask Claude Code, Codex and Antigravity through their own CLIs, about every five
 minutes while the board is in view. That uses nothing from your plan, needs no setup, and never reads your
-credentials. Codex requires a signed-in CLI with app-server support. A model with its own weekly limit is listed separately.
+credentials. A mark on each bar shows how much of the time has passed, and a click says how much will be left at this
+pace, or when it runs out. Codex requires a signed-in CLI with app-server support. A model with its own weekly limit is listed separately.
 
 ## Development
 

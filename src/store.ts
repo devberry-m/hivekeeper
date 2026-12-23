@@ -1,7 +1,7 @@
 /** Reads and changes the tickets of one project. Every write happens under a lock and is atomic. */
 import fs from "node:fs";
 import path from "node:path";
-import { Document, parse } from "yaml";
+import { Document, parse, parseDocument } from "yaml";
 import { HUMAN, type Actor } from "./actor.ts";
 import { elsewhere, namesElsewhere, sharedGitDir, type Elsewhere } from "./branches.ts";
 import { SECTION, setSection } from "./sections.ts";
@@ -15,6 +15,8 @@ export interface Config {
   prefix: string;
   /** `agents`: agents branch, commit, merge and push. `off`: they leave git alone. */
   git: "agents" | "off";
+  /** A public repository that is worked on directly, as a path from the project. `hive publish` has settings of its own. */
+  public?: string;
 }
 
 export interface Problem {
@@ -73,10 +75,12 @@ export function findRoot(from: string): string | null {
   }
 }
 
-/** What to call a project that wasn't given a name. */
+/** What to call a project that wasn't given a name. A private side, such as x/dev or x/x-DEV, is named after the folder it is in. */
 export function nameOf(root: string): string {
-  const name = path.basename(root);
-  return (name === "dev" && path.basename(path.dirname(root))) || name;
+  const folder = path.basename(root);
+  const parent = path.basename(path.dirname(root));
+  const rest = folder.toLowerCase().startsWith(parent.toLowerCase()) ? folder.slice(parent.length) : folder;
+  return parent && /^[-_. ]?dev$/i.test(rest) ? parent : folder;
 }
 
 export class Store {
@@ -98,7 +102,23 @@ export class Store {
       name: String(raw.name ?? nameOf(root)),
       prefix: prefix.toUpperCase(),
       git: raw.git === "agents" ? "agents" : "off",
+      ...(raw.public ? { public: String(raw.public) } : {}),
     };
+  }
+
+  /** Changes the title. Everything else in the config stays as it is, comments too. */
+  rename(name: string): void {
+    const title = name.replace(/\s+/g, " ").trim();
+    if (!title) throw new HiveError("a project needs a name");
+    this.locked(() => {
+      const file = path.join(this.root, "hive", "config.yml");
+      const config = parseDocument(fs.readFileSync(file, "utf8"));
+      config.set("name", title);
+      const temporary = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, config.toString({ lineWidth: 0 }));
+      fs.renameSync(temporary, file);
+    });
+    this.config.name = title;
   }
 
   /** Files that can't be read are reported, so one bad edit never hides the rest of the board. */

@@ -11,7 +11,7 @@ const RETRY = 3000;
  * Saves answers as they are given. What the user has entered but not yet saved always wins over what
  * comes back from disk, so a refresh in the middle of a sentence never loses it.
  */
-export function useAnswers(id: string, saved: Answers) {
+export function useAnswers(id: string, saved: Answers, items: Set<string>) {
   const [server, setServer] = useState(saved);
   const [unsent, setUnsent] = useState<AnswerPatch>({});
   const [state, setState] = useState<SaveState>("saved");
@@ -19,12 +19,16 @@ export function useAnswers(id: string, saved: Answers) {
   const latest = useRef<AnswerPatch>({});
   const timer = useRef<number | undefined>(undefined);
   const sending = useRef(false);
+  const known = useRef(items);
+  known.current = items;
 
   // A refresh that set off before a save can arrive after it, carrying the older answers.
   useEffect(() => setServer((known) => (saved.updated >= known.updated ? saved : known)), [saved]);
 
   const flush = useCallback(async () => {
     clearTimeout(timer.current);
+    // An item that was taken out of the review can't be saved, and must not hold up the rest.
+    latest.current = still(latest.current, known.current);
     const patch = latest.current;
     if (sending.current || Object.keys(patch).length === 0) return;
     sending.current = true;
@@ -80,6 +84,11 @@ export function useAnswers(id: string, saved: Answers) {
     answers.items[item] = { ...NO_ANSWER, ...answers.items[item], ...fields };
   }
   return { answers, change, flush, state, error };
+}
+
+function still({ items = {}, ...rest }: AnswerPatch, known: Set<string>): AnswerPatch {
+  const kept = Object.entries(items).filter(([id]) => known.has(id));
+  return kept.length ? { ...rest, items: Object.fromEntries(kept) } : rest;
 }
 
 /** What is left to send after `sent` was saved: only things changed again in the meantime. */

@@ -87,16 +87,23 @@ Put options, pictures, before and after comparisons and documents on a review pa
               compare: [{ src: old.png, label: Before }, { src: new.png, label: After }]
             - title: Alert sound
               media: [{ src: soft.mp3, label: Soft }, { src: sharp.mp3, label: Sharp }]
+            - title: Drag to reorder
+              page: mock/reorder.html
             - title: Full write-up
               doc: docs/menu.md
 
-\`media\` plays mp3, wav, ogg, opus, m4a, flac, mp4 and webm files.
+\`media\` plays mp3, wav, ogg, opus, m4a, flac, mp4 and webm files. \`page\` is a working mock-up to try at phone,
+tablet and desktop size: one HTML file with its styles and scripts inside. It can't load anything else, so
+write pictures and fonts into it as \`data:\` addresses. \`pages\` takes several.
 
 For mutually exclusive options, add \`choice: single\` beside \`items\` in that section. One pick answers
 the whole section. Omit it for independent feedback. A flat deck can also use it at the top level.
 
 It prints a link: give that to the user. \`hive review <name> --wait\` returns once they finish, and prints
-their answers; run it in the background. Without \`--wait\` it prints what they have answered so far.
+their answers; run it in the background. Notes on a picture come with their place, in percent from its top left. Without \`--wait\` it prints what they have answered so far.
+After changing something they asked for, make the next round with \`follows: <review>\` in the deck, or \`--follows\`.
+Items that keep their title show what the user said last time, and the old picture next to the new one if the
+new one has a new file name.
 Look at each picture yourself before you ask someone else to.
 
 ## Plan limits

@@ -1,4 +1,4 @@
-import type { AgentTool, Answer, Answers, Priority, Review, Project, ReviewSummary, State, Ticket, Usage } from "../../src/types.ts";
+import type { AgentTool, Answer, Answers, Found, OpenedReview, Priority, PublicSide, Project, ReviewSummary, State, Survey, Ticket, Usage } from "../../src/types.ts";
 
 export type * from "../../src/types.ts";
 export { quietFor } from "../../src/types.ts";
@@ -65,7 +65,11 @@ export const PROJECT = /^\/p\/([^/]+)/.exec(location.pathname)?.[1] ?? "";
 const API = PROJECT ? `/api/p/${PROJECT}` : "/api";
 export const EVENTS = `${API}/events`;
 
+export const getOverview = () => call<Survey[]>("GET", "/api/overview");
+export const searchTickets = (query: string) => call<Found[]>("GET", `/api/search?q=${encodeURIComponent(query)}`);
 export const getProjects = () => call<Project[]>("GET", "/api/projects");
+/** Null for a project without a public side. */
+export const getPublic = () => call<PublicSide | null>("GET", `${API}/public`);
 export const getBoard = () => call<Board>("GET", `${API}/board`);
 export const getAgents = () => call<AgentTool[]>("GET", "/api/agents");
 export const startAgent = (id: string, tool: string) => call<Change>("POST", `${API}/tickets/${id}/start`, { tool });
@@ -78,12 +82,16 @@ export interface AnswerPatch {
   finished?: boolean;
 }
 
-export const getReview = (id: string) => call<Review & { docs: Record<string, string> }>("GET", `${API}/reviews/${id}`);
+export const getReview = (id: string) => call<OpenedReview>("GET", `${API}/reviews/${id}`);
 export const sendAnswers = (id: string, patch: AnswerPatch) => call<Answers>("PATCH", `${API}/reviews/${id}`, patch);
 export const fileUrl = (id: string, src: string) => `${API}/reviews/${id}/file?src=${encodeURIComponent(src)}`;
+/** A picture from a review in any project. */
+export const projectFile = (key: string, review: string, src: string) => `/api/p/${key}/reviews/${review}/file?src=${encodeURIComponent(src)}`;
 export const patchTicket = (id: string, patch: object) => call<Change>("PATCH", `${API}/tickets/${id}`, patch);
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+
+export const plural = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
 
 export function until(iso: string): string {
   const minutes = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60_000));

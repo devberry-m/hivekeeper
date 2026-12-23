@@ -1,43 +1,99 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { reviewProgress, VERDICTS } from "../../src/types.ts";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { isAnswered, reviewProgress, VERDICTS, type Pin } from "../../src/types.ts";
 import {
-  ago, getReview, fileUrl, type Answer, type Deck, type Picture, type Review, type ReviewItem, type ReviewSummary, type Verdict,
+  ago, fileUrl, getReview, plural, type Answer, type Answers, type Deck, type OpenedReview, type Picture, type ReviewItem, type ReviewSummary, type Verdict,
 } from "./api.ts";
 import { Agent } from "./app.tsx";
+import { Duel, ENOUGH } from "./duel.tsx";
+import { Focus } from "./focus.tsx";
+import { LastTime, lastTime, type Last } from "./last-time.tsx";
+import { PageCard, PageDialog } from "./live-page.tsx";
 import { Markdown } from "./markdown.tsx";
+import { Compare, Zoom } from "./picture.tsx";
+import { PinList } from "./pins.tsx";
 import { NO_ANSWER, useAnswers } from "./use-answers.ts";
+import { Versus, type Contender } from "./versus.tsx";
 
-const VERDICT_LABEL: Record<Verdict, string> = { pick: "Pick", shortlist: "Shortlist", tweak: "Needs a tweak", reject: "Reject" };
+export const VERDICT_LABEL: Record<Verdict, string> = { pick: "Pick", shortlist: "Shortlist", tweak: "Tweak", reject: "Reject" };
 
 type Filter = "all" | "unanswered" | "commented" | Verdict;
 const FILTERS: [Filter, string][] = [
-  ["all", "All"], ["unanswered", "Unanswered"], ["pick", "Picks"], ["shortlist", "Shortlist"], ["tweak", "Tweaks"], ["commented", "Commented"],
+  ["all", "All"], ["unanswered", "Unanswered"], ["pick", "Picks"], ["shortlist", "Shortlist"], ["tweak", "Tweaks"], ["reject", "Rejected"], ["commented", "Commented"],
 ];
+/** Up to here everything is easy to find without filters, or a list of sections. */
+const FEW_ITEMS = 6;
+const FEW_SECTIONS = 3;
 
-const itemsOf = (deck: Deck) => deck.sections.flatMap((section) => section.items);
+type Section = Deck["sections"][number];
 const cardId = (item: string) => `item-${item}`;
+/** Comparisons and documents need the whole width. */
+const isWide = (item: ReviewItem) => item.compare.length > 0 || item.doc !== "";
+/** Wide items sit in a row of their own, so the others can share the full width between them. */
+const rows = (items: ReviewItem[]) => items.reduce<ReviewItem[][]>((all, item) => {
+  const row = all.at(-1);
+  if (row && !isWide(item) && !isWide(row[0]!)) row.push(item);
+  else all.push([item]);
+  return all;
+}, []);
+/** Every picture of these items, named so that two of them can be told apart in a list. */
+const contenders = (items: ReviewItem[]): Contender[] => items.flatMap((item) => {
+  const pictures = [...item.images, ...item.compare];
+  return pictures.map((picture, index) => ({ ...picture, name: pictures.length > 1 ? `${item.title}: ${picture.label || index + 1}` : item.title }));
+});
+/** Options that can be put up against each other in pairs: all pictures, or all text. */
+const contest = ({ items }: Section) => items.length >= ENOUGH && (items.every((item) => item.images.length) || items.every((item) => item.text && !item.images.length && !isWide(item) && !item.pages.length && !item.media.length));
+/** The first two pictures to show: of the same item if it has several, or else of the first two items. */
+const opponents = (pictures: Contender[]): [number, number] => [0, Math.min(1, pictures.length - 1)];
+const sectionId = (index: number) => `section-${index}`;
 
 export function ReviewList({ reviews, open }: { reviews: ReviewSummary[]; open: (id: string) => void }) {
   if (!reviews.length) {
     return <p class="empty">No reviews yet. When an agent wants you to choose between options or look at something, it shows up here.</p>;
   }
+  const newest = [...reviews].sort((a, b) => b.created.localeCompare(a.created));
+  const groups = [["Waiting for you", newest.filter((item) => !item.finished)], ["Finished", newest.filter((item) => item.finished)]] as const;
   return (
-    <ul class="review-list">
-      {[...reviews].sort((a, b) => Number(!!a.finished) - Number(!!b.finished) || b.created.localeCompare(a.created)).map((item) => (
-        <li key={item.id}>
-          <button class="link" onClick={() => open(item.id)}>{item.title}</button>
-          <span class="muted">{item.finished ? "Finished" : `${item.answered} of ${item.total} answered`}</span>
-          <span class="muted"><Agent name={item.author} /> <time>{ago(item.created)}</time> {item.ticket}</span>
-        </li>
+    <div class="review-list">
+      {groups.map(([name, items]) => items.length > 0 && (
+        <section key={name}>
+          <h2>{name} <span class="count">{items.length}</span></h2>
+          <ul>{items.map((item) => <ReviewRow key={item.id} review={item} open={() => open(item.id)} />)}</ul>
+        </section>
       ))}
-    </ul>
+    </div>
   );
 }
 
-type Loaded = Review & { docs: Record<string, string> };
+function ReviewRow({ review, open }: { review: ReviewSummary; open: () => void }) {
+  return (
+    <li class={review.finished ? "finished" : ""} onClick={open}>
+      <Cover review={review} />
+      <div>
+        <button class="card-title">{review.title}</button>
+        <p class="about">{review.finished && review.picked.length ? <><span class="verdict-name pick">Picked</span> {review.picked.join(", ")}</> : review.about}</p>
+        <p class="claim">{review.round > 1 && <span class="round">Round {review.round}</span>}<Agent name={review.author} /> <time>{ago(review.created)}</time> <span class="id">{review.ticket}</span></p>
+      </div>
+      {!review.finished && <span class="muted">{review.answered} of {review.total}</span>}
+    </li>
+  );
+}
 
-export function ReviewPage({ id, version, openTicket }: { id: string; version: number; openTicket: (id: string) => void }) {
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+/** The first picture of a review. */
+export function Cover({ review }: { review: ReviewSummary }) {
+  return review.cover ? <img class="cover" src={fileUrl(review.id, review.cover)} alt="" loading="lazy" /> : null;
+}
+
+interface PageProps {
+  id: string;
+  version: number;
+  /** Another review that waits for an answer. */
+  next: ReviewSummary | undefined;
+  openTicket: (id: string) => void;
+  openReview: (id: string) => void;
+}
+
+export function ReviewPage({ id, version, ...rest }: PageProps) {
+  const [loaded, setLoaded] = useState<OpenedReview | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     let current = true;
@@ -45,19 +101,25 @@ export function ReviewPage({ id, version, openTicket }: { id: string; version: n
     return () => { current = false; };
   }, [id, version]);
   if (!loaded) return <div class="review"><p class="empty">{error}</p></div>;
-  return <OpenReview loaded={loaded} openTicket={openTicket} />;
+  return <OpenReview loaded={loaded} {...rest} />;
 }
 
-function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: string) => void }) {
-  const { deck, docs } = loaded;
-  const { answers, change, flush, state, error } = useAnswers(deck.id, loaded.answers);
+function OpenReview({ loaded, next, openTicket, openReview }: { loaded: OpenedReview } & Omit<PageProps, "id" | "version">) {
+  const { deck, docs, previous, round } = loaded;
+  const before = lastTime(previous);
+  const { answers, change, flush, state, error } = useAnswers(deck.id, loaded.answers, new Set(deck.sections.flatMap((section) => section.items.map((item) => item.id))));
   const [filter, setFilter] = useState<{ name: Filter; ids: Set<string> | null }>({ name: "all", ids: null });
-  const [zoom, setZoom] = useState<{ pictures: Picture[]; index: number } | null>(null);
-  const items = itemsOf(deck);
+  const [zoom, setZoom] = useState<{ item: ReviewItem; pictures: Picture[]; index: number } | null>(null);
+  const [trying, setTrying] = useState<{ item: ReviewItem; start: number } | null>(null);
+  const [duel, setDuel] = useState<Section | null>(null);
+  const [versus, setVersus] = useState<{ pictures: Contender[]; start: [number, number] } | null>(null);
+  /** The item the focus view opened on, or empty while it is closed. */
+  const [focus, setFocus] = useState("");
+  const items = deck.sections.flatMap((section) => section.items);
   const of = (item: string) => answers.items[item] ?? NO_ANSWER;
   const { answered, total, unanswered } = reviewProgress(deck.sections, answers);
   const fits = (name: Filter, id: string, answer: Answer) =>
-    name === "all" || (name === "unanswered" ? unanswered.has(id) : name === "commented" ? answer.comment.trim() !== "" : answer.verdict === name);
+    name === "all" || (name === "unanswered" ? unanswered.has(id) : name === "commented" ? answer.comment.trim() !== "" || !!answer.pins?.length : answer.verdict === name);
 
   /** The list is fixed when a filter is chosen, so a card never disappears while it is being answered. */
   const choose = (name: Filter) =>
@@ -67,6 +129,28 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
     if (filter.ids) setFilter({ name: "all", ids: null });
     requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView({ block: "start" }));
   };
+  const answer = (section: Section, item: ReviewItem, edit: Partial<Answer>, typing = false) => {
+    const edits: Record<string, Partial<Answer>> = { [item.id]: edit };
+    if (section.choice && edit.verdict === "pick") {
+      for (const other of section.items) if (other.id !== item.id && of(other.id).verdict === "pick") edits[other.id] = { verdict: "" };
+    }
+    change({ items: edits }, typing);
+  };
+  const first = [...unanswered][0] ?? items[0]!.id;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "f" || event.ctrlKey || event.metaKey || event.altKey || (event.target as HTMLElement).closest("input, textarea, select, dialog")) return;
+      event.preventDefault();
+      setFocus(first);
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [first]);
+  const pinning = (item: ReviewItem) => ({
+    pins: of(item.id).pins ?? [],
+    set: (pins: Pin[], typing = false) => change({ items: { [item.id]: { pins } } }, typing),
+    leave: () => void flush(),
+  });
   const finish = (
     <button class={answers.finished ? "" : "primary"} onClick={() => change({ finished: !answers.finished })}>
       {answers.finished ? "Reopen" : "Finish review"}
@@ -76,85 +160,81 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
   return (
     <div class="review">
       <div class="review-bar">
-        <strong>{answered} of {total} answered</strong>
-        <div class="filters" role="group" aria-label="Show">
-          {FILTERS.map(([name, label]) => <button key={name} aria-pressed={filter.name === name} onClick={() => choose(name)}>{label}</button>)}
-        </div>
+        <Pips deck={deck} answers={answers} jump={jump} />
+        <span class="muted">{answered} of {total} answered</span>
         <span class="spacer" />
         <span class={state === "failed" ? "offline" : "muted"} role="status">
           {state === "failed" ? `Not saved, trying again: ${error}` : state === "saving" ? "Saving" : answers.updated ? "Saved" : ""}
         </span>
+        <button onClick={() => setFocus(first)}>One at a time <kbd>F</kbd></button>
         {finish}
       </div>
 
       <div class="review-body">
-        {deck.sections.length > 1 && (
-          <nav class="contents" aria-label="Sections">
-            {deck.sections.map((section, index) => {
-              const count = reviewProgress([section], answers);
-              return (
-                <button key={index} class="quiet" onClick={() => jump(`section-${index}`)}>
-                  {section.title || `Part ${index + 1}`}
-                  <span class="count">{count.answered}/{count.total}</span>
-                </button>
-              );
-            })}
-          </nav>
-        )}
+        {deck.sections.length > FEW_SECTIONS && <Contents deck={deck} answers={answers} jump={jump} />}
         <div class="review-main">
           <header>
             <h2>{deck.title}</h2>
             <p class="claim">
               <Agent name={deck.author} /> <time>{ago(deck.created)}</time>
               {deck.ticket && <button class="link" onClick={() => openTicket(deck.ticket)}>{deck.ticket}</button>}
+              {previous && <span>Round {round}, after <button class="link" onClick={() => openReview(previous.deck.id)}>{previous.deck.title}</button></span>}
             </p>
             {deck.intro && <Markdown text={deck.intro} />}
+            {items.length > FEW_ITEMS && (
+              <div class="filters" role="group" aria-label="Show">
+                {FILTERS.map(([name, label]) => {
+                  const count = items.filter((item) => fits(name, item.id, of(item.id))).length;
+                  return (count > 0 || filter.name === name) && (
+                    <button key={name} aria-pressed={filter.name === name} onClick={() => choose(name)}>{label} <span class="count">{count}</span></button>
+                  );
+                })}
+              </div>
+            )}
           </header>
 
           {deck.sections.map((section, index) => {
             const visible = section.items.filter(shown);
             if (!visible.length) return null;
+            const pictures = contenders(section.items);
+            const chosen = section.choice ? section.items.some((item) => of(item.id).verdict === "pick") : false;
             return (
-              <section key={index} id={`section-${index}`}>
-                {section.title && <h3>{section.title}</h3>}
+              <section key={index} id={sectionId(index)}>
+                {(section.title || section.choice || pictures.length > 1) && (
+                  <h3>{section.title || (section.choice ? "Choose one" : "")}{section.choice && section.title && <span class="hint">{chosen ? "Chosen" : "Choose one"}</span>}
+                    <span class="spacer" />
+                    {contest(section) && <button onClick={() => setDuel(section)}>This or that</button>}
+                    {pictures.length > 1 && <button class="compare-start" onClick={() => setVersus({ pictures, start: opponents(pictures) })}>Compare pictures</button>}
+                  </h3>
+                )}
                 {section.intro && <Markdown text={section.intro} />}
-                {section.choice && <p class="muted">Choose one option. Picking another replaces your selection.</p>}
-                <div class="items">
-                  {visible.map((item) => (
+                {rows(visible).map((row) => <div key={row[0]!.id} class={`items ${chosen ? "chosen" : ""}`}>
+                  {row.map((item) => (
                     <Item
                       key={item.id} single={!!section.choice} deck={deck.id} item={item} doc={docs[item.doc]} answer={of(item.id)}
-                      set={(next, typing) => {
-                        const edits: Record<string, Partial<Answer>> = { [item.id]: next };
-                        if (section.choice && next.verdict === "pick") {
-                          for (const other of section.items) {
-                            if (other.id !== item.id && of(other.id).verdict === "pick") edits[other.id] = { verdict: "" };
-                          }
-                        }
-                        change({ items: edits }, typing);
-                      }} leave={() => void flush()}
-                      zoom={(pictures, at) => setZoom({ pictures, index: at })}
+                      set={(edit, typing) => answer(section, item, edit, typing)} leave={() => void flush()}
+                      zoom={(pictures, at) => setZoom({ item, pictures, index: at })} tryOut={(start) => setTrying({ item, start })}
+                      last={before.get(item.id)} compare={(pictures, start) => setVersus({ pictures, start })}
                     />
                   ))}
-                </div>
+                </div>)}
               </section>
             );
           })}
           {filter.ids?.size === 0 && <p class="empty">Nothing here. <button class="link" onClick={() => choose("all")}>Show all</button></p>}
 
           <section class="wrap-up">
-            <h3>Overall</h3>
-            <label>Anything that applies to the whole review
-              <textarea rows={4} value={answers.notes} onInput={(event) => change({ notes: event.currentTarget.value }, true)} onBlur={() => void flush()} />
-            </label>
-            {VERDICTS.map((verdict) => {
-              const chosen = items.filter((item) => of(item.id).verdict === verdict);
-              return chosen.length > 0 && (
-                <p key={verdict}><span class={`verdict-name ${verdict}`}>{VERDICT_LABEL[verdict]}</span>{" "}
-                  {chosen.map((item) => <button key={item.id} class="link" onClick={() => jump(cardId(item.id))}>{item.title}</button>)}
-                </p>
-              );
-            })}
-            <div class="row">{finish}</div>
+            <h3>{answers.finished ? "What the agent reads" : "Before you finish"}</h3>
+            <div class="wrap-up-sides">
+              <Summary deck={deck} answers={answers} unanswered={unanswered} jump={jump} />
+              <label>Anything about the review as a whole
+                <Grow rows={3} value={answers.notes} set={(notes) => change({ notes }, true)} leave={() => void flush()} label="Notes on the whole review" />
+              </label>
+            </div>
+            <div class="row wrap">
+              {finish}
+              {answers.finished && next && <button class="primary" onClick={() => openReview(next.id)}>Next: {next.title}</button>}
+            </div>
             <p class="muted">
               {answers.finished
                 ? "Finished. Agents can see that you're done, and you can still change your answers."
@@ -163,7 +243,85 @@ function OpenReview({ loaded, openTicket }: { loaded: Loaded; openTicket: (id: s
           </section>
         </div>
       </div>
-      {zoom && <Zoom deck={deck.id} {...zoom} close={() => setZoom(null)} />}
+      {focus && (
+        <Focus deck={deck} docs={docs} first={focus} unanswered={unanswered} of={of} answer={answer} leave={() => void flush()}
+          progress={<Pips deck={deck} answers={answers} />} pinning={pinning} before={before} compare={(pictures, start) => setVersus({ pictures, start })} zoom={(item, pictures, index) => setZoom({ item, pictures, index })}
+          close={(last) => { setFocus(""); jump(cardId(last)); }} />
+      )}
+      {trying && <PageDialog deck={deck.id} title={trying.item.title} pages={trying.item.pages} start={trying.start} close={() => setTrying(null)} />}
+      {duel && <Duel deck={deck.id} title={duel.title || deck.title} items={duel.items} pick={(item) => answer(duel, item, { verdict: "pick" })} close={() => setDuel(null)} />}
+      {versus && <Versus deck={deck.id} {...versus} close={() => setVersus(null)} />}
+      {zoom && <Zoom deck={deck.id} pictures={zoom.pictures} index={zoom.index} pinning={pinning(zoom.item)} close={() => setZoom(null)} />}
+    </div>
+  );
+}
+
+/** One cell for each question, in the colour of its answer. */
+function Pips({ deck, answers, jump }: { deck: Deck; answers: Answers; jump?: (target: string) => void }) {
+  const questions = deck.sections.flatMap((section, index) => {
+    if (!section.choice) return section.items.map((item) => ({ target: cardId(item.id), title: item.title, answer: answers.items[item.id] }));
+    const picked = section.items.find((item) => answers.items[item.id]?.verdict === "pick");
+    return [{ target: sectionId(index), title: section.title || deck.title, answer: picked && answers.items[picked.id] }];
+  });
+  return (
+    <div class="pips">
+      {questions.map(({ target, title, answer }) => {
+        const state = !isAnswered(answer) ? "" : answer!.verdict || "said";
+        const word = !state ? "no answer yet" : state === "said" ? "answered" : VERDICT_LABEL[state as Verdict].toLowerCase();
+        return <button key={target} class={`pip ${state}`} title={`${title}: ${word}`} aria-label={`${title}: ${word}`} disabled={!jump} onClick={() => jump?.(target)} />;
+      })}
+    </div>
+  );
+}
+
+function Contents({ deck, answers, jump }: { deck: Deck; answers: Answers; jump: (target: string) => void }) {
+  const [current, setCurrent] = useState(0);
+  const list = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const page = list.current!.closest(".review")!;
+    const look = () => {
+      const tops = deck.sections.map((_, index) => document.getElementById(sectionId(index))?.getBoundingClientRect().top ?? Infinity);
+      setCurrent(Math.max(0, tops.findLastIndex((top) => top < page.getBoundingClientRect().top + 160)));
+    };
+    look();
+    page.addEventListener("scroll", look, { passive: true });
+    return () => page.removeEventListener("scroll", look);
+  }, [deck.id, deck.sections.length]);
+  return (
+    <nav ref={list} class="contents" aria-label="Sections">
+      {deck.sections.map((section, index) => {
+        const count = reviewProgress([section], answers);
+        return (
+          <button key={index} class="quiet" aria-current={index === current ? "true" : undefined} onClick={() => jump(sectionId(index))}>
+            {section.title || `Part ${index + 1}`}
+            <span class="count">{count.answered}/{count.total}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+function Summary({ deck, answers, unanswered, jump }: { deck: Deck; answers: Answers; unanswered: Set<string>; jump: (target: string) => void }) {
+  const items = deck.sections.flatMap((section) => section.items);
+  const line = (key: string, name: string, chosen: ReviewItem[], target = (item: ReviewItem) => cardId(item.id)) => chosen.length > 0 && (
+    <p key={key}><span class={`verdict-name ${key}`}>{name}</span>
+      <span>{chosen.map((item) => <button key={item.id} class="link" onClick={() => jump(target(item))}>{item.title}</button>)}</span>
+    </p>
+  );
+  const verdict = (id: string) => answers.items[id]?.verdict;
+  const open = deck.sections.flatMap((section, index) => section.choice
+    ? (unanswered.has(section.items[0]!.id) ? [{ ...section.items[0]!, title: section.title || deck.title, section: index }] : [])
+    : section.items.filter((item) => unanswered.has(item.id)).map((item) => ({ ...item, section: -1 })));
+  return (
+    <div class="summary">
+      {VERDICTS.map((name) => line(name, VERDICT_LABEL[name], items.filter((item) => verdict(item.id) === name)))}
+      {line("said", "Only rated or commented", items.filter((item) => isAnswered(answers.items[item.id]) && !verdict(item.id)))}
+      {open.length > 0 && (
+        <p><span class="verdict-name">No answer</span>
+          <span>{open.map((item) => <button key={item.id} class="link quiet" onClick={() => jump(item.section < 0 ? cardId(item.id) : sectionId(item.section))}>{item.title}</button>)}</span>
+        </p>
+      )}
     </div>
   );
 }
@@ -174,16 +332,19 @@ interface ItemProps {
   item: ReviewItem;
   doc: string | undefined;
   answer: Answer;
-  set: (next: Partial<Answer>, typing?: boolean) => void;
+  set: (edit: Partial<Answer>, typing?: boolean) => void;
   leave: () => void;
   zoom: (pictures: Picture[], index: number) => void;
+  tryOut: (page: number) => void;
+  last: Last | undefined;
+  compare: (pictures: Contender[], start: [number, number]) => void;
 }
 
-function Item({ single, deck, item, doc, answer, set, leave, zoom }: ItemProps) {
+function Item({ single, deck, item, doc, answer, set, leave, zoom, tryOut, last, compare }: ItemProps) {
   const [view, setView] = useState(0);
   const picture = item.images[view];
   return (
-    <article id={cardId(item.id)} class={`item ${answer.verdict} ${item.compare.length || item.doc ? "wide" : ""}`} aria-label={item.title}>
+    <article id={cardId(item.id)} class={`item ${answer.verdict} ${isWide(item) ? "wide" : ""}`} aria-label={item.title}>
       <h4>{item.title}</h4>
       {item.compare.length === 2 && <Compare deck={deck} before={item.compare[0]!} after={item.compare[1]!} zoom={(index) => zoom(item.compare, index)} />}
       {picture && (
@@ -200,97 +361,76 @@ function Item({ single, deck, item, doc, answer, set, leave, zoom }: ItemProps) 
           )}
         </>
       )}
+      {item.pages.map((page, index) => <PageCard key={page.src} deck={deck} page={page} open={() => tryOut(index)} />)}
       {item.media.map((clip) => <Clip key={clip.src} deck={deck} clip={clip} title={item.title} />)}
       {item.text && <Markdown text={item.text} />}
-      {doc !== undefined && <div class="doc" tabIndex={0}><Markdown text={doc} /></div>}
-      <div class="answer">
-        {single ? (
-          <div class="verdicts">
-            <button class="pick" aria-pressed={answer.verdict === "pick"}
-              onClick={() => set({ verdict: answer.verdict === "pick" ? "" : "pick" })}>
-              {answer.verdict === "pick" ? "Selected" : "Pick this option"}
-            </button>
-          </div>
-        ) : <>
-          <div class="stars" role="group" aria-label="Rating">
-            {[1, 2, 3, 4, 5].map((n) => (
-              <button key={n} class={n <= answer.stars ? "on" : ""} aria-pressed={n === answer.stars} aria-label={`${n} of 5`}
-                onClick={() => set({ stars: answer.stars === n ? 0 : n })}>★</button>
-            ))}
-          </div>
+      {doc !== undefined && <Doc text={doc} />}
+      <LastTime item={item} last={last} compare={compare} />
+      <PinList item={item} pins={answer.pins ?? []} open={zoom} />
+      <AnswerControls single={single} title={item.title} answer={answer} set={set} leave={leave} />
+    </article>
+  );
+}
+
+export function AnswerControls({ single, title, answer, set, leave }: { title: string } & Pick<ItemProps, "single" | "answer" | "set" | "leave">) {
+  return (
+    <div class="answer">
+      {single ? (
+        <button class="pick choice" aria-pressed={answer.verdict === "pick"} onClick={() => set({ verdict: answer.verdict === "pick" ? "" : "pick" })}>
+          {answer.verdict === "pick" ? "Picked" : "Pick this one"}
+        </button>
+      ) : (
+        <div class="answer-row">
           <div class="verdicts" role="group" aria-label="Verdict">
             {VERDICTS.map((verdict) => (
               <button key={verdict} class={verdict} aria-pressed={answer.verdict === verdict}
                 onClick={() => set({ verdict: answer.verdict === verdict ? "" : verdict })}>{VERDICT_LABEL[verdict]}</button>
             ))}
           </div>
-        </>}
-        <textarea rows={2} placeholder="Comment" aria-label={`Comment on ${item.title}`} value={answer.comment}
-          onInput={(event) => set({ comment: event.currentTarget.value }, true)} onBlur={leave} />
-      </div>
-    </article>
+          <div class="stars" role="group" aria-label="Rating">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button key={n} class={n <= answer.stars ? "on" : ""} aria-pressed={n === answer.stars} aria-label={`${n} of 5`}
+                onClick={() => set({ stars: answer.stars === n ? 0 : n })}>★</button>
+            ))}
+          </div>
+        </div>
+      )}
+      <Grow rows={1} value={answer.comment} set={(comment) => set({ comment }, true)} leave={leave} label={`Comment on ${title}`} placeholder="Add a comment" />
+    </div>
   );
 }
 
-function Clip({ deck, clip, title }: { deck: string; clip: Picture; title: string }) {
+/** A text box that is as tall as its text. */
+export function Grow({ value, set, leave, label, rows, placeholder }: { value: string; set: (text: string) => void; leave: () => void; label: string; rows: number; placeholder?: string }) {
+  const box = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const area = box.current!;
+    area.style.height = "auto";
+    if (area.scrollHeight > area.clientHeight) area.style.height = `${area.scrollHeight + area.offsetHeight - area.clientHeight}px`;
+  }, [value]);
+  return <textarea ref={box} class="grow" rows={rows} value={value} placeholder={placeholder} aria-label={label} onInput={(event) => set(event.currentTarget.value)} onBlur={leave} />;
+}
+
+/** Long documents start folded, so the answer below them is never far away. */
+function Doc({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (!open) setLong(box.current!.scrollHeight > box.current!.clientHeight + 4); }, [text, open]);
+  return (
+    <div class={`doc ${open ? "open" : ""} ${long ? "long" : ""}`}>
+      <div ref={box} class="doc-text"><Markdown text={text} /></div>
+      {long && <button class="quiet" onClick={() => setOpen(!open)}>{open ? "Fold" : `Read all of it, ${plural(text.trim().split(/\s+/).length, "word")}`}</button>}
+    </div>
+  );
+}
+
+export function Clip({ deck, clip, title }: { deck: string; clip: Picture; title: string }) {
   const player = { src: fileUrl(deck, clip.src), controls: true, preload: "metadata", "aria-label": clip.label || title } as const;
   return (
     <figure class="clip">
       {clip.label && <figcaption>{clip.label}</figcaption>}
       {/\.(mp4|webm)$/i.test(clip.src) ? <video {...player} playsInline /> : <audio {...player} />}
     </figure>
-  );
-}
-
-function Compare({ deck, before, after, zoom }: { deck: string; before: Picture; after: Picture; zoom: (index: number) => void }) {
-  const [split, setSplit] = useState(50);
-  const names = [before.label || "Before", after.label || "After"] as const;
-  const follow = (event: PointerEvent) => {
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    setSplit(Math.min(100, Math.max(0, ((event.clientX - box.left) / box.width) * 100)));
-  };
-  return (
-    <div class="compare">
-      <div class="curtain"
-        onPointerDown={(event) => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); follow(event); }}
-        onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) follow(event); }}
-      >
-        <img src={fileUrl(deck, after.src)} alt={names[1]} draggable={false} />
-        <img src={fileUrl(deck, before.src)} alt={names[0]} draggable={false} class="over" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }} />
-        <span class="divider" style={{ left: `${split}%` }} />
-      </div>
-      <div class="compare-row">
-        <button class="quiet" onClick={() => zoom(0)}>{names[0]}</button>
-        <input type="range" min="0" max="100" value={split} aria-label={`Compare ${names[0]} and ${names[1]}`} onInput={(event) => setSplit(Number(event.currentTarget.value))} />
-        <button class="quiet" onClick={() => zoom(1)}>{names[1]}</button>
-      </div>
-    </div>
-  );
-}
-
-function Zoom({ deck, pictures, index, close }: { deck: string; pictures: Picture[]; index: number; close: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [at, setAt] = useState(index);
-  const [full, setFull] = useState(false);
-  useEffect(() => dialog.current?.showModal(), []);
-  const step = (by: number) => setAt((value) => (value + by + pictures.length) % pictures.length);
-  const picture = pictures[at]!;
-  const src = useMemo(() => fileUrl(deck, picture.src), [deck, picture.src]);
-  return (
-    <dialog ref={dialog} class="zoom" onClose={close} aria-label={picture.label || "Picture"}
-      onKeyDown={(event) => {
-        if (pictures.length > 1 && event.key === "ArrowLeft") step(-1);
-        if (pictures.length > 1 && event.key === "ArrowRight") step(1);
-      }}
-    >
-      <div class="zoom-bar">
-        <span>{picture.label || picture.src.split("/").at(-1)}</span>
-        <span class="spacer" />
-        {pictures.length > 1 && <><button onClick={() => step(-1)}>Previous</button><button onClick={() => step(1)}>Next</button></>}
-        <button aria-pressed={full} onClick={() => setFull(!full)}>Actual size</button>
-        <button class="primary" onClick={() => dialog.current?.close()}>Close</button>
-      </div>
-      <div class={`zoom-stage ${full ? "full" : ""}`}><img src={src} alt={picture.label} onClick={() => setFull(!full)} /></div>
-    </dialog>
   );
 }

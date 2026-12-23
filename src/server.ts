@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import { HUMAN } from "./actor.ts";
 import { installedAgents, startAgent } from "./agents.ts";
 import { HiveError, type Change, type Fields, type NewTicket, type Store } from "./store.ts";
-import { listProjects, openProject } from "./projects.ts";
-import { IMAGE_TYPES, MEDIA_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
+import { listProjects, openProject, searchProjects, surveyProjects } from "./projects.ts";
+import { publicSide } from "./public.ts";
+import { IMAGE_TYPES, MEDIA_TYPES, PAGE_TYPES, Reviews, type AnswerPatch } from "./reviews.ts";
 import type { State } from "./types.ts";
 import { readUsage, refreshUsage } from "./usage.ts";
 
@@ -130,8 +131,10 @@ async function handle(
   }
   const { pathname: address, searchParams } = new URL(request.url ?? "/", "http://localhost");
   const method = request.method ?? "GET";
-  if (!address.startsWith("/api/")) return sendFile(response, /^\/p\/[\w-]+\/?$/.test(address) ? "/" : address);
+  if (!address.startsWith("/api/")) return sendFile(response, /^\/(all|p\/[\w-]+)\/?$/.test(address) ? "/" : address);
   if (method === "GET" && address === "/api/projects") return send(response, 200, listProjects());
+  if (method === "GET" && address === "/api/overview") return send(response, 200, surveyProjects());
+  if (method === "GET" && address === "/api/search") return send(response, 200, searchProjects(searchParams.get("q") ?? ""));
   if (method === "GET" && address === "/api/about") return send(response, 200, { pid: process.pid });
 
   if (method === "GET" && address === "/api/agents") return send(response, 200, installedAgents());
@@ -147,6 +150,7 @@ async function handle(
     const { tickets: elsewhere, clashes } = store.elsewhere(tickets);
     return send(response, 200, { project, tickets, elsewhere, reviews, problems: [...problems, ...clashes, ...more] });
   }
+  if (method === "GET" && pathname === "/api/public") return send(response, 200, publicSide(store));
   if (method === "GET" && pathname === "/api/usage") {
     // Answers with what is known now. The page asks again while `refreshing` is true.
     void refreshUsage();
@@ -156,8 +160,7 @@ async function handle(
   if (method === "GET" && review) {
     const reviews = new Reviews(store);
     if (review[2]) return sendReviewFile(request, response, reviews.file(review[1]!, searchParams.get("src") ?? ""));
-    const found = reviews.get(review[1]!);
-    return send(response, 200, { ...found, docs: reviews.docs(found) });
+    return send(response, 200, reviews.open(review[1]!));
   }
   if (method === "GET" && pathname === "/api/events") return listenTo(store, rooms, response);
 
@@ -220,6 +223,16 @@ function send(response: http.ServerResponse, status: number, value: unknown): vo
   response.end(JSON.stringify(value));
 }
 
+/** An SVG opened on its own is a page. This stops it running scripts here. */
+const PICTURE_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+/**
+ * A page from a review may run its own scripts, also when opened on its own. The sandbox gives it an origin
+ * of its own, so it can't read or change the board, and it can't load anything. On the board, where it is in
+ * a frame, it can't leave for another address either.
+ */
+const PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+  + "media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts";
+
 /** Browsers ask for parts of a clip, and can't skip around in one that only comes whole. */
 function sendReviewFile(request: http.IncomingMessage, response: http.ServerResponse, file: string): void {
   const { size } = fs.statSync(file);
@@ -237,14 +250,14 @@ function sendReviewFile(request: http.IncomingMessage, response: http.ServerResp
     response.statusCode = 206;
     response.setHeader("content-range", `bytes ${start}-${end}/${size}`);
   }
+  const extension = path.extname(file).toLowerCase();
   response.writeHead(response.statusCode, {
-    "content-type": { ...IMAGE_TYPES, ...MEDIA_TYPES }[path.extname(file).toLowerCase()]!,
+    "content-type": { ...IMAGE_TYPES, ...MEDIA_TYPES, ...PAGE_TYPES }[extension]!,
     "content-length": Math.max(0, end - start + 1),
     "accept-ranges": "bytes",
     "cache-control": "no-cache",
     "x-content-type-options": "nosniff",
-    // An SVG opened on its own is a page. This stops it running scripts here.
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    "content-security-policy": extension in PAGE_TYPES ? PAGE_POLICY : PICTURE_POLICY,
   });
   if (!size) return void response.end();
   // Players drop a request part way when the user skips. That is no reason to keep the file open.
@@ -266,7 +279,7 @@ function sendFile(response: http.ServerResponse, pathname: string): void {
     "cache-control": "no-cache",
     "x-content-type-options": "nosniff",
     "content-security-policy":
-      "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   });
   fs.createReadStream(file).pipe(response);
 }

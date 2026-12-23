@@ -6,6 +6,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { guide } from "../src/guide.ts";
 import { init, initNamed, initPublic } from "../src/init.ts";
+import { keyOf } from "../src/projects.ts";
 import { Store } from "../src/store.ts";
 import { HUMAN, project } from "./helpers.ts";
 
@@ -51,10 +52,24 @@ test("a new project gets a private dev/ in git, named after the project", (t) =>
   assert.ok(fs.existsSync(path.join(root, "hive/publish/config.yml")));
   assert.deepEqual(fs.readdirSync(dir).sort(), ["AGENTS.md", "CLAUDE.md", "dev"]);
   assert.deepEqual(initNamed(dir, {}, HUMAN).written, []);
-  // Plain init in a folder called dev uses the project's name as well.
-  fs.mkdirSync(path.join(dir, "../meadow/dev"), { recursive: true });
-  init(path.join(dir, "../meadow/dev"), {});
-  assert.equal(new Store(path.join(dir, "../meadow/dev")).config.name, "meadow");
+  // Plain init in the private side uses the project's name as well, however that folder is spelled.
+  for (const [folder, name] of [["meadow/dev", "meadow"], ["barn/DEV", "barn"], ["pond/pond-DEV", "pond"], ["fields/web-dev", "web-dev"]] as const) {
+    const root = path.join(dir, "..", folder);
+    fs.mkdirSync(root, { recursive: true });
+    init(root, {});
+    assert.equal(new Store(root).config.name, name);
+  }
+});
+
+test("a new title changes nothing else, and the project keeps its address", (t) => {
+  const { root } = project(t);
+  const file = path.join(root, "hive/config.yml");
+  const [before, key] = [fs.readFileSync(file, "utf8"), keyOf(root)];
+  new Store(root).rename("  Orchard:  the #1 app ");
+  assert.equal(new Store(root).config.name, "Orchard: the #1 app");
+  assert.equal(fs.readFileSync(file, "utf8").replace(/^name: .*$/m, "name: Demo"), before);
+  assert.equal(keyOf(root), key);
+  assert.throws(() => new Store(root).rename(" "), /needs a name/);
 });
 
 test("an empty clone keeps its remote when it gets its two sides", (t) => {

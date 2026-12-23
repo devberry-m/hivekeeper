@@ -62,6 +62,8 @@ export interface ReviewItem {
   media: Picture[];
   /** Empty, or exactly two pictures of the same thing. */
   compare: Picture[];
+  /** Web pages to try out, each a single HTML file. */
+  pages: Picture[];
   /** A Markdown file, as a path from the project root. */
   doc: string;
 }
@@ -73,7 +75,18 @@ export interface Deck {
   ticket: string;
   author: string;
   created: string;
+  /** The review this one carries on from, or empty. */
+  follows: string;
   sections: { title: string; intro: string; choice?: "single"; items: ReviewItem[] }[];
+}
+
+/** A note on one spot of a picture. */
+export interface Pin {
+  src: string;
+  /** Percent of the picture's width and height, from its top left corner. */
+  x: number;
+  y: number;
+  text: string;
 }
 
 export interface Answer {
@@ -81,6 +94,7 @@ export interface Answer {
   stars: number;
   verdict: Verdict | "";
   comment: string;
+  pins?: Pin[];
 }
 
 export interface Answers {
@@ -96,8 +110,19 @@ export interface Review {
   answers: Answers;
 }
 
+/** A review with what the page needs to show it. */
+export interface OpenedReview extends Review {
+  /** The text of each document in it. */
+  docs: Record<string, string>;
+  /** The round before this one. */
+  previous: Review | null;
+  /** 1 for a review that follows nothing. */
+  round: number;
+}
+
 export interface ReviewSummary {
   id: string;
+  round: number;
   title: string;
   ticket: string;
   author: string;
@@ -105,6 +130,12 @@ export interface ReviewSummary {
   finished: string;
   total: number;
   answered: number;
+  /** Its first picture, or empty. */
+  cover: string;
+  /** What is in it, in a few words. */
+  about: string;
+  /** Titles of the items with a pick. */
+  picked: string[];
 }
 
 export interface UsageWindow {
@@ -128,6 +159,31 @@ export interface Usage {
   hints: string[];
   /** Newer numbers are on their way. */
   refreshing: boolean;
+}
+
+const HOUR = 3_600_000;
+/** Before this share of a window has passed, what was used says little about the rest. */
+const TOO_EARLY = 5;
+
+export interface Pace {
+  /** Percent of the window's time that has passed. */
+  passed: number;
+  /** Percent used by the reset if it goes on like this. Null when it is too early to tell. */
+  expected: number | null;
+  /** When it runs out at this pace, as an ISO time, or empty if it lasts until the reset. */
+  out: string;
+}
+
+/** How fast a window is being used up. Null for one that hasn't started, or whose length isn't known. */
+export function pace({ name, used, resets }: UsageWindow, now = Date.now()): Pace | null {
+  const length = /^5-hour/i.test(name) ? 5 * HOUR : /week/i.test(name) ? 7 * 24 * HOUR : 0;
+  const end = Date.parse(resets);
+  if (!length || Number.isNaN(end) || used === null) return null;
+  const since = Math.min(length, Math.max(0, length - (end - now)));
+  const passed = (since / length) * 100;
+  if (passed < TOO_EARLY) return { passed, expected: null, out: "" };
+  const expected = (used / passed) * 100;
+  return { passed, expected, out: expected > 100 && used < 100 ? new Date(now + since * (100 / used - 1)).toISOString() : "" };
 }
 
 /** Rounds, but only says 0% or 100% when that is exactly so. */
@@ -156,6 +212,57 @@ export interface AgentTool {
   name: string;
 }
 
+/**
+ * How far the newest private work has come. `behind` is still to be prepared, `committed` only has to be pushed.
+ * A public repository that is worked on directly skips `prepared` and `read`.
+ */
+export type ReleaseStage = "behind" | "prepared" | "read" | "committed" | "current";
+
+export interface CommitLine {
+  sha: string;
+  at: string;
+  text: string;
+  /** Ids named in its message. */
+  tickets: string[];
+}
+
+/** A project's private and public sides, compared. */
+export interface PublicSide {
+  stage: ReleaseStage;
+  /** Whether `hive publish` makes it. If not, it is a repository of its own that is worked on directly. */
+  generated: boolean;
+  dev: {
+    folder: string;
+    /** Empty when the folder isn't in git. */
+    branch: string;
+    /** The branch releases are made from. */
+    from: string;
+    /** Changed files that aren't committed. */
+    unsaved: number;
+    last: CommitLine | null;
+  };
+  public: {
+    folder: string;
+    /** Its newest tag. Empty before the first one. */
+    version: string;
+    /** Commits that are public since that tag. */
+    since: number;
+    /** What is online, as far as this computer knows. Null when nothing is. */
+    last: CommitLine | null;
+    /** Its web page, when the remote's address says. */
+    address: string;
+  };
+  /** Private commits that aren't public, the newest first. */
+  commits: CommitLine[];
+  /** What going public would change. */
+  files: { name: string; change: "add" | "change" | "remove" }[];
+  /** Why it can't be compared, or empty. */
+  problem: string;
+}
+
+/** Commits say more than files. Without any on record, such as after an edit to the list of files, those are counted. */
+export const changesIn = (side: PublicSide) => side.commits.length || side.files.length;
+
 /** One line in the list of projects. */
 export interface Project {
   key: string;
@@ -166,12 +273,55 @@ export interface Project {
   waiting: number;
   doing: number;
   ready: number;
+  /** Null without a public side. */
+  public: { stage: ReleaseStage; version: string; changes: number } | null;
   /** Why it can't be read, or empty. */
   problem: string;
 }
 
+/** A ticket or a review, as the page of all projects shows it. */
+export interface Entry {
+  id: string;
+  /** What to put after # in the project's address to open it. */
+  link: string;
+  title: string;
+  by: string;
+  /** The last sign of work on it. */
+  at: string;
+  /** An agent claimed it and hasn't written anything for long. */
+  quiet: boolean;
+  done: number;
+  total: number;
+  /** A review's first picture, or empty. */
+  cover: string;
+}
+
+export interface LogLine extends LogEntry {
+  id: string;
+  title: string;
+}
+
+/** One project on the page of all projects. */
+export interface Survey {
+  project: Project;
+  waiting: Entry[];
+  doing: Entry[];
+  /** Its latest log lines, newest first. */
+  log: LogLine[];
+}
+
+/** A ticket found by searching all projects. */
+export interface Found {
+  project: { key: string; name: string };
+  id: string;
+  title: string;
+  state: State;
+  /** The line that matched, if the title didn't. */
+  text: string;
+}
+
 export function isAnswered(answer: Answer | undefined): boolean {
-  return !!answer && (answer.stars > 0 || answer.verdict !== "" || answer.comment.trim() !== "");
+  return !!answer && (answer.stars > 0 || answer.verdict !== "" || answer.comment.trim() !== "" || !!answer.pins?.length);
 }
 
 /** A single-choice section contributes one question, regardless of option comments. */
